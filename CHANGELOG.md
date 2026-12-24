@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.3](https://github.com/VerstandTech/pasting/compare/v0.1.2...v0.1.3) (2026-12-24)
+
+
+### Features
+
+* **desktop:** add SSRF-safe OpenGraph & og:image link previews with automatic enrichment ([b2ef205](https://github.com/VerstandTech/pasting/commit/b2ef2052446aea388d40ec5ef2cc2fabf8255fd4))
+
+
+### Bug Fixes
+
+* **desktop:** fix direct auto-paste focus/Accessibility on macOS and MacBook Delete key ([85c4f0a](https://github.com/VerstandTech/pasting/commit/85c4f0a467326ab8eae24740e75fcd1461c062ce))
+
 ## [0.1.2](https://github.com/VerstandTech/pasting/compare/v0.1.1...v0.1.2) (2026-12-24)
 
 
