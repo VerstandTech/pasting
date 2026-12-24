@@ -2,6 +2,8 @@
 //!
 //! Shared at compile time by `pasting-application` / `pasting-infra-local` and `apps/server`.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use pasting_domain::{BlobId, DeviceId, HlcTimestamp, OutboxEntityKind, OutboxOperation};
 use serde::{Deserialize, Serialize};
@@ -93,6 +95,87 @@ pub enum SyncWakeupEvent {
     Heartbeat {
         server_time: DateTime<Utc>,
     },
+}
+
+/// Registers (or refreshes) a desktop/mobile device and returns a signed bearer token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterDeviceRequest {
+    pub email: String,
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterDeviceResponse {
+    pub user_id: String,
+    pub device_id: DeviceId,
+    pub access_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+}
+
+/// Platform-specific downloadable update artifact published in `latest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformArtifact {
+    /// Direct download URL for the update archive / installer.
+    pub url: String,
+    /// Lowercase 64-char hex SHA-256 digest verified before installing.
+    pub sha256: String,
+    /// Optional human-friendly installer URL (e.g. `.dmg`, `.exe`, `.deb`).
+    pub installer_url: Option<String>,
+}
+
+/// Signed/checksummed release manifest served at `releases/latest/download/latest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseManifest {
+    pub version: String,
+    pub published_at: DateTime<Utc>,
+    pub notes: String,
+    pub artifacts: BTreeMap<String, PlatformArtifact>,
+}
+
+/// Returns the canonical platform key matching keys in `ReleaseManifest::artifacts`.
+pub const fn current_platform_key() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-aarch64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "macos-x86_64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "windows-aarch64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-aarch64"
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        "unknown"
+    }
 }
 
 /// Builds deterministic AAD bytes bound to `(user_id, entity_id, schema_version)`.

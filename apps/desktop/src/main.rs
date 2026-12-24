@@ -12,13 +12,18 @@ use gpui::{
 };
 use gpui_platform::application;
 use pasting_application::CaptureOutcome;
+use pasting_infra_local::{DEFAULT_UPDATE_MANIFEST_URL, UpdateState, check_for_update};
 use pasting_platform_macos::{
     GlobalHotkeyBridge, MacOsTray, TrayAnchor, configure_app_as_accessory,
-    configure_front_window_as_popover,
+    configure_front_window_as_popover, set_application_icon,
 };
+use pasting_protocol::current_platform_key;
 
 use crate::popover::{POPOVER_HEIGHT, POPOVER_WIDTH, SplitSpotlightPopover};
 use crate::state::AppServices;
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon@2x.png");
 
 fn compute_top_right_bounds(tray: &MacOsTray, cx: &App) -> Bounds<gpui::Pixels> {
     let display_bounds = cx.primary_display().map_or_else(
@@ -40,16 +45,17 @@ fn compute_bounds_from_anchor(
     let margin = 12.0_f32;
 
     let (origin_x, origin_y) = if let Some(anchor) = anchor {
+        // Right-align popover cleanly beneath the menu bar tray icon
         #[allow(clippy::cast_possible_truncation)]
-        let ideal_x = (anchor.center_x as f32) - (POPOVER_WIDTH * 0.72);
+        let ideal_x = (anchor.center_x as f32) - POPOVER_WIDTH + 36.0;
         let min_x = screen_x + margin;
         let max_x = (screen_x + screen_w - POPOVER_WIDTH - margin).max(min_x);
         #[allow(clippy::cast_possible_truncation)]
-        let top_y = (anchor.bottom_y as f32) + 8.0;
+        let top_y = (anchor.bottom_y as f32) + 6.0;
         (ideal_x.clamp(min_x, max_x), top_y)
     } else {
         let right_x = (screen_x + screen_w - POPOVER_WIDTH - margin).max(screen_x + margin);
-        (right_x, 38.0)
+        (right_x, 34.0)
     };
 
     Bounds {
@@ -76,8 +82,9 @@ fn main() {
 
     application().run(move |cx: &mut App| {
         configure_app_as_accessory();
+        set_application_icon(APP_ICON_PNG);
 
-        let tray = match MacOsTray::new() {
+        let tray = match MacOsTray::new(Some(TRAY_ICON_PNG)) {
             Ok(t) => Rc::new(t),
             Err(err) => {
                 tracing::error!("Failed to create macOS menu bar tray icon: {err}");
@@ -101,6 +108,9 @@ fn main() {
 
         // Open immediately on first launch so user sees the top-right Split Spotlight Popover
         open_popover(&services, &tray, &active_window, &active_view, cx);
+
+        // Background loop 0: Auto-check for updates on app open and every 6 hours
+        spawn_auto_update_loop(&services, &active_view, cx);
 
         // Background loop 1: Poll global Cmd+Shift+V hotkey and tray icon clicks (35ms)
         let services_hk = services.clone();
@@ -126,55 +136,109 @@ fn main() {
         .detach();
 
         // Background loop 2: Watch NSPasteboard changeCount (180ms) and capture automatically
-        let services_clip = services.clone();
-        let view_clip = active_view.clone();
-        let mut last_change_count = services_clip
-            .clipboard
-            .as_ref()
-            .map_or(0, |c| c.change_count());
+        spawn_clipboard_watcher_loop(&services, &active_view, cx);
+    });
+}
 
-        cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(180))
-                    .await;
+fn spawn_clipboard_watcher_loop(
+    services: &Arc<AppServices>,
+    active_view: &Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>>,
+    cx: &mut App,
+) {
+    let services_clip = services.clone();
+    let view_clip = active_view.clone();
+    let mut last_change_count = services_clip
+        .clipboard
+        .as_ref()
+        .map_or(0, |c| c.change_count());
 
-                let Some(clip_adapter) = services_clip.clipboard.as_ref() else {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+
+            let Some(clip_adapter) = services_clip.clipboard.as_ref() else {
+                continue;
+            };
+            let current = clip_adapter.change_count();
+            if current != last_change_count {
+                last_change_count = current;
+                if clip_adapter.is_self_write(current) {
                     continue;
-                };
-                let current = clip_adapter.change_count();
-                if current != last_change_count {
-                    last_change_count = current;
-                    if clip_adapter.is_self_write(current) {
-                        continue;
-                    }
+                }
 
-                    match services_clip.capture_current_clipboard() {
-                        Ok(CaptureOutcome::Captured(item) | CaptureOutcome::Deduplicated(item)) => {
-                            tracing::info!(
-                                id = %item.id,
-                                kind = ?item.kind(),
-                                app = ?item.source_app.as_ref().map(|a| &a.display_name),
-                                "captured clipboard entry"
-                            );
-                            cx.update(|cx| {
-                                if let Some(view) = view_clip.borrow().as_ref() {
-                                    view.update(cx, |popover, cx| {
-                                        popover.reload_items(cx);
-                                    });
-                                }
-                            });
-                        }
-                        Ok(CaptureOutcome::Ignored) => {}
-                        Err(err) => {
-                            tracing::warn!("clipboard capture error: {err}");
-                        }
+                match services_clip.capture_current_clipboard() {
+                    Ok(CaptureOutcome::Captured(item) | CaptureOutcome::Deduplicated(item)) => {
+                        tracing::info!(
+                            id = %item.id,
+                            kind = ?item.kind(),
+                            app = ?item.source_app.as_ref().map(|a| &a.display_name),
+                            "captured clipboard entry"
+                        );
+                        cx.update(|cx| {
+                            if let Some(view) = view_clip.borrow().as_ref() {
+                                view.update(cx, |popover, cx| {
+                                    popover.reload_items(cx);
+                                });
+                            }
+                        });
+                    }
+                    Ok(CaptureOutcome::Ignored) => {}
+                    Err(err) => {
+                        tracing::warn!("clipboard capture error: {err}");
                     }
                 }
             }
-        })
-        .detach();
-    });
+        }
+    })
+    .detach();
+}
+
+fn spawn_auto_update_loop(
+    services: &Arc<AppServices>,
+    active_view: &Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>>,
+    cx: &mut App,
+) {
+    if std::env::var("PASTING_DISABLE_AUTO_UPDATE").as_deref() == Ok("1") {
+        return;
+    }
+
+    let services_upd = services.clone();
+    let view_upd = active_view.clone();
+    let manifest_url = std::env::var("PASTING_UPDATE_URL")
+        .unwrap_or_else(|_| DEFAULT_UPDATE_MANIFEST_URL.to_string());
+
+    cx.spawn(async move |cx| {
+        loop {
+            let url = manifest_url.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    check_for_update(&url, env!("CARGO_PKG_VERSION"), current_platform_key())
+                })
+                .await;
+
+            match result {
+                Ok(Some(info)) => {
+                    tracing::info!(version = %info.version, "update available");
+                    services_upd.set_update_state(UpdateState::Available(info));
+                    cx.update(|cx| {
+                        if let Some(view) = view_upd.borrow().as_ref() {
+                            view.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                }
+                Ok(None) => tracing::debug!("Pasting is up to date"),
+                Err(err) => tracing::debug!("auto-update check skipped: {err}"),
+            }
+
+            cx.background_executor()
+                .timer(Duration::from_secs(6 * 3600))
+                .await;
+        }
+    })
+    .detach();
 }
 
 fn toggle_popover(
@@ -284,11 +348,11 @@ mod tests {
             }),
         );
         assert!((f32::from(clamped.origin.x) - (1280.0 - POPOVER_WIDTH - 12.0)).abs() < 0.01);
-        assert!((f32::from(clamped.origin.y) - 36.0).abs() < 0.01);
+        assert!((f32::from(clamped.origin.y) - 34.0).abs() < 0.01);
 
         // Fallback without tray anchor hugs top-right
         let fallback = compute_bounds_from_anchor(macbook_air, None);
         assert!((f32::from(fallback.origin.x) - (1280.0 - POPOVER_WIDTH - 12.0)).abs() < 0.01);
-        assert!((f32::from(fallback.origin.y) - 38.0).abs() < 0.01);
+        assert!((f32::from(fallback.origin.y) - 34.0).abs() < 0.01);
     }
 }

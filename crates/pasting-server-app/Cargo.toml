@@ -9,3 +9,11 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+pasting-domain = { workspace = true }
+pasting-protocol = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -25,7 +25,9 @@ impl MacOsAppInspector {
 
     #[cfg(target_os = "macos")]
     fn inspect_frontmost_raw(&self) -> Option<(String, String, Option<Vec<u8>>)> {
-        use objc2_app_kit::NSWorkspace;
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSWorkspace};
+        use objc2_foundation::NSDictionary;
 
         let workspace = NSWorkspace::sharedWorkspace();
         let app = workspace.frontmostApplication()?;
@@ -46,12 +48,23 @@ impl MacOsAppInspector {
             .localizedName()
             .map_or_else(|| bundle_id.clone(), |s| s.to_string());
 
-        let tiff_bytes = app
+        // Convert macOS NSImage directly to PNG via AppKit's native NSBitmapImageRep so
+        // multi-page ICNS/TIFF icons decode reliably for every app (Chrome, Antigravity, Figma, etc.).
+        let png_bytes = app
             .icon()
             .and_then(|icon| icon.TIFFRepresentation())
+            .and_then(|tiff| {
+                let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+                let props: objc2::rc::Retained<
+                    NSDictionary<objc2_app_kit::NSBitmapImageRepPropertyKey, AnyObject>,
+                > = NSDictionary::new();
+                unsafe {
+                    rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+                }
+            })
             .map(|data| data.to_vec());
 
-        Some((bundle_id, display_name, tiff_bytes))
+        Some((bundle_id, display_name, png_bytes))
     }
 
     #[cfg(not(target_os = "macos"))]

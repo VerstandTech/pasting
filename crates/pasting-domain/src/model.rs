@@ -146,12 +146,7 @@ impl ClipPayload {
                 .filter(|s| !s.trim().is_empty())
                 .map_or_else(|| strip_url_scheme(url), str::to_owned),
             Self::Color { raw, rgba } => format!("{} · {}", rgba.to_hex(), raw.trim()),
-            Self::Image {
-                width,
-                height,
-                mime_type,
-                ..
-            } => format!("Image · {width}×{height} ({mime_type})"),
+            Self::Image { width, height, .. } => format!("Screenshot · {width}×{height}"),
             Self::Files { entries } => match entries.as_slice() {
                 [] => "Empty file list".into(),
                 [single] => single.name.clone(),

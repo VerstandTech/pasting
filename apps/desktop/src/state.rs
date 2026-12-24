@@ -12,7 +12,7 @@ use pasting_domain::ports::{BlobStore, ClipboardSource, HistoryFilter, SystemClo
 use pasting_domain::{
     BlobId, ClipKind, ClipboardItem, DeviceId, DomainError, DomainResult, ItemId, PrivacyPolicy,
 };
-use pasting_infra_local::{FsBlobStore, SqliteStore};
+use pasting_infra_local::{FsBlobStore, SqliteStore, UpdateState};
 use pasting_platform_macos::{MacOsAppInspector, MacOsClipboard};
 
 /// Top-level dependency injection container wiring domain ports to local SQLite, FS blobs,
@@ -24,6 +24,7 @@ pub struct AppServices {
     pub search: SearchHistoryUseCase,
     pub paste: PasteItemUseCase,
     pub manage: ManageItemsUseCase,
+    pub update_state: Arc<Mutex<UpdateState>>,
     image_cache: Mutex<HashMap<BlobId, Arc<Image>>>,
 }
 
@@ -78,6 +79,7 @@ impl AppServices {
             search,
             paste,
             manage,
+            update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             image_cache: Mutex::new(HashMap::new()),
         }))
     }
@@ -120,8 +122,23 @@ impl AppServices {
             search,
             paste,
             manage,
+            update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             image_cache: Mutex::new(HashMap::new()),
         }))
+    }
+
+    pub fn current_update_state(&self) -> UpdateState {
+        self.update_state
+            .lock()
+            .expect("update_state mutex poisoned")
+            .clone()
+    }
+
+    pub fn set_update_state(&self, state: UpdateState) {
+        *self
+            .update_state
+            .lock()
+            .expect("update_state mutex poisoned") = state;
     }
 
     pub fn capture_current_clipboard(&self) -> DomainResult<CaptureOutcome> {
@@ -204,7 +221,7 @@ impl FilterTab {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::History => "History",
+            Self::History => "All",
             Self::Pinned => "Pinned",
             Self::Links => "Links",
             Self::Code => "Code",

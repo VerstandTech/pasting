@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-test:
+    name: Test, BDD & Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI/Wayland/X11 system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev \
+            libwayland-dev libfontconfig1-dev libasound2-dev pkg-config \
+            libgtk-3-dev libayatana-appindicator3-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Strict Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Unit, Integration, Cucumber BDD & GPUI Headless E2E Tests
+        run: cargo test --workspace
+
+      - name: Build Desktop & Server Binaries
+        run: cargo build --release -p pasting-desktop -p pasting-server
+
+  server-docker:
+    name: Verify Sync Server Docker Image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/server/Dockerfile
+          push: false
+          tags: pasting-server:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

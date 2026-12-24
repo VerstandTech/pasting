@@ -15,14 +15,21 @@ use pasting_domain::ports::{
     ClipboardSource, Clock, HistoryFilter, ItemRepository, OutboxRepository,
 };
 use pasting_domain::{
-    ClipKind, ClipboardItem, CollectionId, DeviceId, DomainError, DomainResult, PrivacyPolicy,
-    RawClipboardCapture, SourceApp,
+    BlobId, ClipKind, ClipboardItem, CollectionId, DeviceId, DomainError, DomainResult,
+    PrivacyPolicy, RawClipboardCapture, SourceApp,
 };
-use pasting_infra_local::{DerivedKeyBundle, FsBlobStore, SqliteStore, XChaCha20Crypto};
+use pasting_infra_local::{
+    DerivedKeyBundle, FsBlobStore, HttpSyncClient, SqliteStore, UpdateInfo, XChaCha20Crypto,
+    check_for_update, download_and_verify_artifact,
+};
 use pasting_protocol::{
-    PullDeltasRequest, PullDeltasResponse, PushDeltasRequest, PushDeltasResponse, SyncDeltaRecord,
+    BlobTicketRequest, BlobTicketResponse, BlobTransferDirection, PlatformArtifact,
+    PullDeltasRequest, PullDeltasResponse, PushDeltasRequest, PushDeltasResponse,
+    RegisterDeviceRequest, ReleaseManifest, SyncDeltaRecord,
 };
+use pasting_server::{build_in_memory_state, build_router};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 
 struct TestClock(Mutex<DateTime<Utc>>);
 
@@ -135,6 +142,7 @@ struct DeviceNode {
     paste: PasteItemUseCase,
     manage: ManageItemsUseCase,
     sync: Option<SyncService>,
+    http_endpoint: Option<(String, String, String, DeviceId, String)>,
 }
 
 impl DeviceNode {
@@ -203,6 +211,61 @@ impl DeviceNode {
             paste,
             manage,
             sync,
+            http_endpoint: None,
+        }
+    }
+
+    fn new_http(
+        name: &str,
+        clock: Arc<TestClock>,
+        base_url: String,
+        access_token: String,
+        user_id: String,
+        device_id: DeviceId,
+        passphrase: String,
+    ) -> Self {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite in memory"));
+        let blobs = Arc::new(FsBlobStore::open(temp_dir.path()).expect("blob store"));
+        let clipboard = Arc::new(FakeClipboard::default());
+
+        let capture = CaptureClipUseCase::new(
+            store.clone(),
+            blobs.clone(),
+            store.clone(),
+            clock.clone(),
+            DeviceContext {
+                device_id: device_id.clone(),
+                device_name: name.to_string(),
+            },
+            PrivacyPolicy::default(),
+        );
+        let search = SearchHistoryUseCase::new(store.clone());
+        let paste = PasteItemUseCase::new(
+            store.clone(),
+            blobs,
+            clipboard.clone(),
+            clock.clone(),
+            device_id.clone(),
+        );
+        let manage = ManageItemsUseCase::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            clock,
+            device_id.clone(),
+        );
+
+        Self {
+            _temp_dir: temp_dir,
+            store,
+            clipboard,
+            capture,
+            search,
+            paste,
+            manage,
+            sync: None,
+            http_endpoint: Some((base_url, access_token, user_id, device_id, passphrase)),
         }
     }
 
@@ -270,6 +333,12 @@ impl PopoverSession {
 struct PastingWorld {
     clock: Arc<TestClock>,
     server: Arc<InMemoryRelayServer>,
+    live_server_url: Option<String>,
+    release_manifest_url: Option<String>,
+    offered_update: Option<UpdateInfo>,
+    last_http_status: Option<u16>,
+    last_blob_ticket: Option<BlobTicketResponse>,
+    last_ticket_user_id: Option<String>,
     devices: HashMap<String, DeviceNode>,
     primary_device: String,
     collections_by_name: HashMap<String, CollectionId>,
@@ -290,6 +359,12 @@ impl PastingWorld {
         Self {
             clock: Arc::new(TestClock::new()),
             server: Arc::new(InMemoryRelayServer::default()),
+            live_server_url: None,
+            release_manifest_url: None,
+            offered_update: None,
+            last_http_status: None,
+            last_blob_ticket: None,
+            last_ticket_user_id: None,
             devices: HashMap::new(),
             primary_device: "MacBook Pro".into(),
             collections_by_name: HashMap::new(),
@@ -874,7 +949,384 @@ fn then_popover_dismissed(world: &mut PastingWorld) {
     assert!(!world.popover.is_open);
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[given("a running Pasting sync server")]
+async fn given_running_server(world: &mut PastingWorld) {
+    let state = build_in_memory_state("bdd-test-jwt-secret-key-at-least-32-bytes");
+    let router = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral server port");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    world.live_server_url = Some(format!("http://{addr}"));
+}
+
+#[given(
+    regex = r#"^user "([^"]+)" registers device "([^"]+)" and device "([^"]+)" sharing E2EE passphrase "([^"]+)"$"#
+)]
+async fn given_user_registers_two_devices(
+    world: &mut PastingWorld,
+    email: String,
+    dev_a: String,
+    dev_b: String,
+    passphrase: String,
+) {
+    let base_url = world.live_server_url.clone().expect("live server started");
+    let base_a = base_url.clone();
+    let email_a = email.clone();
+    let name_a = dev_a.clone();
+    let name_b = dev_b.clone();
+    let id_a = DeviceId::new(dev_a.to_ascii_lowercase().replace(' ', "-")).expect("id a");
+    let id_b = DeviceId::new(dev_b.to_ascii_lowercase().replace(' ', "-")).expect("id b");
+    let first_dev_id = id_a.clone();
+    let second_dev_id = id_b.clone();
+
+    let (reg_a, reg_b) = tokio::task::spawn_blocking(move || {
+        let client = HttpSyncClient::new(&base_a).expect("http client");
+        let a = client
+            .register_device(&RegisterDeviceRequest {
+                email: email_a.clone(),
+                device_id: first_dev_id,
+                device_name: name_a,
+                platform: "macos".into(),
+            })
+            .expect("register a");
+        let b = client
+            .register_device(&RegisterDeviceRequest {
+                email: email_a,
+                device_id: second_dev_id,
+                device_name: name_b,
+                platform: "android".into(),
+            })
+            .expect("register b");
+        (a, b)
+    })
+    .await
+    .expect("spawn_blocking register");
+
+    world.primary_device.clone_from(&dev_a);
+    world.devices.insert(
+        dev_a.clone(),
+        DeviceNode::new_http(
+            &dev_a,
+            world.clock.clone(),
+            base_url.clone(),
+            reg_a.access_token,
+            reg_a.user_id,
+            id_a,
+            passphrase.clone(),
+        ),
+    );
+    world.devices.insert(
+        dev_b.clone(),
+        DeviceNode::new_http(
+            &dev_b,
+            world.clock.clone(),
+            base_url,
+            reg_b.access_token,
+            reg_b.user_id,
+            id_b,
+            passphrase,
+        ),
+    );
+}
+
+#[given(
+    regex = r#"^user "([^"]+)" registers device "([^"]+)" sharing E2EE passphrase "([^"]+)"$"#
+)]
+async fn given_user_registers_one_device(
+    world: &mut PastingWorld,
+    email: String,
+    dev_name: String,
+    passphrase: String,
+) {
+    let base_url = world.live_server_url.clone().expect("live server started");
+    let dev_id = DeviceId::new(dev_name.to_ascii_lowercase().replace(' ', "-")).expect("id");
+    let base_req = base_url.clone();
+    let name_req = dev_name.clone();
+    let id_req = dev_id.clone();
+
+    let reg = tokio::task::spawn_blocking(move || {
+        HttpSyncClient::new(&base_req)
+            .expect("http client")
+            .register_device(&RegisterDeviceRequest {
+                email,
+                device_id: id_req,
+                device_name: name_req,
+                platform: "macos".into(),
+            })
+            .expect("register")
+    })
+    .await
+    .expect("spawn_blocking register");
+
+    world.devices.insert(
+        dev_name.clone(),
+        DeviceNode::new_http(
+            &dev_name,
+            world.clock.clone(),
+            base_url,
+            reg.access_token,
+            reg.user_id,
+            dev_id,
+            passphrase,
+        ),
+    );
+}
+
+#[when("an unauthenticated client attempts to pull sync deltas")]
+async fn when_unauth_pull(world: &mut PastingWorld) {
+    let url = format!(
+        "{}/v1/sync/pull",
+        world.live_server_url.as_deref().expect("live server")
+    );
+    let status = tokio::task::spawn_blocking(move || {
+        reqwest::blocking::Client::new()
+            .post(url)
+            .json(&PullDeltasRequest {
+                device_id: DeviceId::new("anon-device").expect("anon id"),
+                since_seq: 0,
+                limit: 10,
+            })
+            .send()
+            .expect("send unauth pull")
+            .status()
+            .as_u16()
+    })
+    .await
+    .expect("spawn_blocking unauth pull");
+    world.last_http_status = Some(status);
+}
+
+#[when(regex = r#"^"([^"]+)" syncs over HTTP with the live server$"#)]
+async fn when_device_syncs_http(world: &mut PastingWorld, device: String) {
+    let dev = world.device(&device);
+    let (base_url, token, user_id, device_id, passphrase) = dev
+        .http_endpoint
+        .clone()
+        .expect("http endpoint configured");
+    let store = dev.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let client = Arc::new(
+            HttpSyncClient::new(&base_url)
+                .expect("http client")
+                .with_token(token),
+        );
+        let bundle = DerivedKeyBundle::from_passphrase(
+            passphrase.as_bytes(),
+            b"0123456789abcdef_pasting_bdd",
+        )
+        .expect("derive key bundle");
+        let crypto = Arc::new(XChaCha20Crypto::new("bdd-http-key-v1", bundle.payload_key));
+        let sync = SyncService::new(
+            &user_id,
+            device_id,
+            store.clone(),
+            store.clone(),
+            store,
+            crypto,
+            client,
+        );
+        sync.sync_once(50).expect("http sync succeeds");
+    })
+    .await
+    .expect("spawn_blocking sync");
+}
+
+#[when(
+    regex = r#"^"([^"]+)" requests a Cloudflare R2 upload ticket for a (\d+) byte encrypted blob$"#
+)]
+async fn when_requests_r2_ticket(world: &mut PastingWorld, device: String, size_bytes: u64) {
+    let dev = world.device(&device);
+    let (base_url, token, user_id, _device_id, _passphrase) = dev
+        .http_endpoint
+        .clone()
+        .expect("http endpoint configured");
+    let ticket = tokio::task::spawn_blocking(move || {
+        HttpSyncClient::new(&base_url)
+            .expect("http client")
+            .with_token(token)
+            .request_blob_ticket(&BlobTicketRequest {
+                blob_id: BlobId::from_bytes(b"bdd-encrypted-r2-blob"),
+                size_bytes,
+                direction: BlobTransferDirection::Upload,
+            })
+            .expect("request r2 ticket")
+    })
+    .await
+    .expect("spawn_blocking ticket");
+    world.last_blob_ticket = Some(ticket);
+    world.last_ticket_user_id = Some(user_id);
+}
+
+#[then(regex = r#"^the server responds with status (\d+)$"#)]
+fn then_server_status(world: &mut PastingWorld, expected: u16) {
+    assert_eq!(world.last_http_status, Some(expected));
+}
+
+#[then("the server returns a valid SigV4 presigned R2 URL scoped to that user")]
+fn then_valid_sigv4_r2_url(world: &mut PastingWorld) {
+    let ticket = world.last_blob_ticket.as_ref().expect("blob ticket");
+    let user_id = world.last_ticket_user_id.as_deref().expect("user_id");
+    assert!(ticket.presigned_url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+    assert!(ticket.presigned_url.contains("X-Amz-Signature="));
+    assert!(ticket.presigned_url.contains("X-Amz-Expires=300"));
+    assert!(ticket.presigned_url.contains(&format!("users/{user_id}/blobs/")));
+}
+
+async fn spawn_mock_release_server(
+    version: String,
+    platform: String,
+    payload: Vec<u8>,
+    valid_checksum: bool,
+) -> String {
+    use std::collections::BTreeMap;
+
+    use axum::Router;
+    use axum::routing::get;
+    use sha2::{Digest, Sha256};
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind release mock");
+    let addr = listener.local_addr().expect("release mock addr");
+    let base = format!("http://{addr}");
+
+    let digest = if valid_checksum {
+        hex::encode(Sha256::digest(&payload))
+    } else {
+        "0".repeat(64)
+    };
+
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(
+        platform,
+        PlatformArtifact {
+            url: format!("{base}/pasting-update.bin"),
+            sha256: digest,
+            installer_url: None,
+        },
+    );
+
+    let manifest = ReleaseManifest {
+        version,
+        published_at: Utc::now(),
+        notes: "BDD release test".into(),
+        artifacts,
+    };
+    let manifest_json = serde_json::to_string(&manifest).expect("manifest json");
+
+    let router = Router::new()
+        .route("/latest.json", get(move || async move { manifest_json }))
+        .route("/pasting-update.bin", get(move || async move { payload }));
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    format!("{base}/latest.json")
+}
+
+#[given(
+    regex = r#"^a release server hosting version "([^"]+)" with valid checksum for platform "([^"]+)"$"#
+)]
+async fn given_release_server_valid(world: &mut PastingWorld, version: String, platform: String) {
+    let url = spawn_mock_release_server(
+        version,
+        platform,
+        b"authentic-pasting-release-binary".to_vec(),
+        true,
+    )
+    .await;
+    world.release_manifest_url = Some(url);
+}
+
+#[given(
+    regex = r#"^a release server hosting version "([^"]+)" with a mismatched checksum for platform "([^"]+)"$"#
+)]
+async fn given_release_server_tampered(
+    world: &mut PastingWorld,
+    version: String,
+    platform: String,
+) {
+    let url = spawn_mock_release_server(
+        version,
+        platform,
+        b"tampered-release-binary".to_vec(),
+        false,
+    )
+    .await;
+    world.release_manifest_url = Some(url);
+}
+
+#[when(regex = r#"^Pasting version "([^"]+)" on "([^"]+)" checks for updates$"#)]
+async fn when_checks_for_updates(
+    world: &mut PastingWorld,
+    current_version: String,
+    platform: String,
+) {
+    let url = world
+        .release_manifest_url
+        .clone()
+        .expect("release server started");
+    let found = tokio::task::spawn_blocking(move || {
+        check_for_update(&url, &current_version, &platform).expect("check_for_update succeeds")
+    })
+    .await
+    .expect("spawn_blocking check_for_update");
+    world.offered_update = found;
+}
+
+#[then(regex = r#"^an update to version "([^"]+)" is offered$"#)]
+fn then_update_offered(world: &mut PastingWorld, expected: String) {
+    let info = world.offered_update.as_ref().expect("expected update");
+    assert_eq!(info.version, expected);
+}
+
+#[then("no update is offered")]
+fn then_no_update(world: &mut PastingWorld) {
+    assert!(world.offered_update.is_none());
+}
+
+#[then("downloading the offered update succeeds with verified integrity")]
+async fn then_download_verified(world: &mut PastingWorld) {
+    let artifact = world
+        .offered_update
+        .as_ref()
+        .expect("offered update")
+        .artifact
+        .clone();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dir_path = dir.path().to_path_buf();
+    let saved = tokio::task::spawn_blocking(move || {
+        download_and_verify_artifact(&artifact, &dir_path).expect("verified download")
+    })
+    .await
+    .expect("spawn_blocking download");
+    assert!(saved.exists());
+}
+
+#[then("downloading the offered update is rejected with a checksum error")]
+async fn then_download_rejected(world: &mut PastingWorld) {
+    let artifact = world
+        .offered_update
+        .as_ref()
+        .expect("offered update")
+        .artifact
+        .clone();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let dir_path = dir.path().to_path_buf();
+    let err = tokio::task::spawn_blocking(move || {
+        download_and_verify_artifact(&artifact, &dir_path).expect_err("checksum mismatch rejected")
+    })
+    .await
+    .expect("spawn_blocking download");
+    assert!(matches!(err, DomainError::Crypto(_)));
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let features_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

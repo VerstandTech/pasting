@@ -21,12 +21,12 @@ mod imp {
 
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+    use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSImage, NSScreen, NSStatusBar, NSStatusItem,
         NSVariableStatusItemLength, NSWindowCollectionBehavior,
     };
-    use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
+    use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSSize, NSString};
     use pasting_domain::{DomainError, DomainResult};
 
     use super::TrayAnchor;
@@ -72,7 +72,7 @@ mod imp {
     }
 
     impl MacOsTrayInner {
-        pub fn new() -> DomainResult<Self> {
+        pub fn new(tray_icon_png: Option<&[u8]>) -> DomainResult<Self> {
             let mtm = MainThreadMarker::new().ok_or_else(|| {
                 DomainError::Platform("MacOsTray must be created on the main thread".into())
             })?;
@@ -84,16 +84,29 @@ mod imp {
             let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
 
             if let Some(button) = status_item.button(mtm) {
-                let symbol_name = NSString::from_str("doc.on.clipboard");
-                let desc = NSString::from_str("Pasting Clipboard Manager");
-                if let Some(img) =
-                    NSImage::imageWithSystemSymbolName_accessibilityDescription(&symbol_name, Some(&desc))
-                {
+                let custom_img = tray_icon_png.and_then(|bytes| {
+                    let data = NSData::with_bytes(bytes);
+                    let img = NSImage::initWithData(NSImage::alloc(), &data)?;
+                    img.setSize(NSSize::new(18.0, 18.0));
                     img.setTemplate(true);
+                    Some(img)
+                });
+
+                if let Some(img) = custom_img {
                     button.setImage(Some(&img));
                 } else {
-                    let fallback = NSString::from_str("P");
-                    button.setTitle(&fallback);
+                    let symbol_name = NSString::from_str("doc.on.clipboard");
+                    let desc = NSString::from_str("Pasting Clipboard Manager");
+                    if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                        &symbol_name,
+                        Some(&desc),
+                    ) {
+                        img.setTemplate(true);
+                        button.setImage(Some(&img));
+                    } else {
+                        let fallback = NSString::from_str("P");
+                        button.setTitle(&fallback);
+                    }
                 }
 
                 unsafe {
@@ -138,6 +151,18 @@ mod imp {
         }
     }
 
+    pub fn set_application_icon(png_bytes: &[u8]) {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let data = NSData::with_bytes(png_bytes);
+            if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {
+                let app = NSApplication::sharedApplication(mtm);
+                unsafe {
+                    app.setApplicationIconImage(Some(&img));
+                }
+            }
+        }
+    }
+
     /// Configures the current GPUI popover window to float cleanly above all spaces & full-screen apps.
     pub fn configure_front_window_as_popover() {
         if let Some(mtm) = MainThreadMarker::new() {
@@ -176,14 +201,14 @@ pub struct MacOsTray {
 
 impl MacOsTray {
     #[cfg(target_os = "macos")]
-    pub fn new() -> DomainResult<Self> {
+    pub fn new(tray_icon_png: Option<&[u8]>) -> DomainResult<Self> {
         Ok(Self {
-            inner: imp::MacOsTrayInner::new()?,
+            inner: imp::MacOsTrayInner::new(tray_icon_png)?,
         })
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn new() -> DomainResult<Self> {
+    pub fn new(_tray_icon_png: Option<&[u8]>) -> DomainResult<Self> {
         Ok(Self {
             _clicked: Arc::new(AtomicBool::new(false)),
         })
@@ -233,3 +258,11 @@ pub fn configure_front_window_as_popover() {
 
 #[cfg(not(target_os = "macos"))]
 pub fn configure_front_window_as_popover() {}
+
+#[cfg(target_os = "macos")]
+pub fn set_application_icon(png_bytes: &[u8]) {
+    imp::set_application_icon(png_bytes);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_application_icon(_png_bytes: &[u8]) {}

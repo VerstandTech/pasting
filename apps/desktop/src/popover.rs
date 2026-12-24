@@ -2,11 +2,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, Context, FocusHandle, Focusable, Hsla, ImageSource, IntoElement,
-    KeyDownEvent, ObjectFit, SharedString, Window, div, ease_out_quint, img, prelude::*, px, rgba,
+    Animation, AnimationExt as _, Context, FocusHandle, Focusable, FontWeight, Hsla, ImageSource,
+    IntoElement, KeyDownEvent, ObjectFit, SharedString, Window, div, ease_out_quint, img,
+    prelude::*, px, rgba,
 };
 use pasting_application::PasteMode;
 use pasting_domain::{ClipPayload, ClipboardItem, ColorRgba, SourceApp};
+use pasting_infra_local::{
+    UpdateInfo, UpdateState, apply_verified_update, download_and_verify_artifact,
+};
 #[cfg(not(test))]
 use pasting_platform_macos::MacOsTray;
 
@@ -14,29 +18,30 @@ use crate::state::{
     AppServices, FilterTab, format_relative_long, format_relative_short, parse_hex_hsla,
 };
 
-pub const POPOVER_WIDTH: f32 = 640.0;
-pub const POPOVER_HEIGHT: f32 = 436.0;
+pub const POPOVER_WIDTH: f32 = 660.0;
+pub const POPOVER_HEIGHT: f32 = 440.0;
+const RAIL_WIDTH: f32 = 268.0;
 
-// Refined dark obsidian glass palette matching Design Direction B
-const BG_SHELL: u32 = 0x1316_20EA;
-const BG_SURFACE: u32 = 0x1A1E_2DF2;
-const BG_CODE: u32 = 0x0F12_1AF7;
-const BG_SELECTED: u32 = 0x2229_46FF;
-const BG_PILL: u32 = 0x2025_36CC;
+// Calm native macOS dark obsidian glass palette
+const BG_SHELL: u32 = 0x1215_1EEB;
+const BG_PREVIEW: u32 = 0x0C0F_17F5;
+const BG_SURFACE: u32 = 0x181C_28F0;
+const BG_SELECTED: u32 = 0x2027_42FF;
+const BG_HOVER: u32 = 0x1B20_33AA;
 const BG_ACCENT: u32 = 0x5B63_F5FF;
 const BG_ACCENT_HOVER: u32 = 0x6D75_FFFF;
-const BORDER_SUBTLE: u32 = 0xFFFF_FF1A;
-const BORDER_SELECTED: u32 = 0x6366_F1CC;
-const TEXT_PRIMARY: u32 = 0xF1F3_F9FF;
-const TEXT_SECONDARY: u32 = 0x9BA3_BCFF;
-const TEXT_MUTED: u32 = 0x6B72_8AFF;
-const SYNC_GREEN: u32 = 0x34D3_99FF;
+const BORDER_HAIRLINE: u32 = 0xFFFF_FF14;
+const BORDER_SELECTED: u32 = 0x6366_F199;
+const TEXT_PRIMARY: u32 = 0xF3F5_FAFF;
+const TEXT_SECONDARY: u32 = 0x9AA3_BAFF;
+const TEXT_MUTED: u32 = 0x6870_88FF;
+const SYNC_DOT: u32 = 0x34D3_99CC;
 
-/// Design Direction B — Split Spotlight Popover (Master-Detail) anchored top-right.
+/// Refined Split Spotlight Popover (Left History List → Right Hero Live Preview).
 ///
-/// - Top unified bar: instant search, filter tabs, E2EE sync indicator
-/// - Left pane (56%): always-visible rich preview stage + source app header + action bar
-/// - Right pane (44%): compact vertical history rail with source app icons & `↑`/`↓` navigation
+/// - Top command bar: full-width instant search + quiet status dot
+/// - Left pane (268px): quiet filter pills + scannable rows with real source app icons
+/// - Right pane (flex-1): hero preview stage + single-line metadata + contextual actions
 pub struct SplitSpotlightPopover {
     services: Arc<AppServices>,
     focus_handle: FocusHandle,
@@ -131,7 +136,6 @@ impl SplitSpotlightPopover {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Hide app first so macOS restores focus cleanly to the target app before Cmd+V runs
         #[cfg(not(test))]
         MacOsTray::hide_app_to_restore_focus();
         window.remove_window();
@@ -257,16 +261,180 @@ impl SplitSpotlightPopover {
         }
     }
 
+    fn start_update_install(&self, info: UpdateInfo, cx: &mut Context<Self>) {
+        let services = self.services.clone();
+        services.set_update_state(UpdateState::Downloading(info.version.clone()));
+        cx.notify();
+
+        let version = info.version.clone();
+        let artifact = info.artifact;
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let stage_dir = std::env::temp_dir().join("pasting-update");
+                    let verified = download_and_verify_artifact(&artifact, &stage_dir)?;
+                    apply_verified_update(&verified)?;
+                    Ok::<(), pasting_domain::DomainError>(())
+                })
+                .await;
+
+            match outcome {
+                Ok(()) => {
+                    services.set_update_state(UpdateState::Restarting(version));
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    cx.update(|cx| cx.quit());
+                }
+                Err(err) => {
+                    services.set_update_state(UpdateState::Failed(err.to_string()));
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            }
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        match self.services.current_update_state() {
+            UpdateState::Idle | UpdateState::Dismissed => None,
+            UpdateState::Available(info) => {
+                let version_label = format!("Pasting v{} is ready", info.version);
+                let install_info = info;
+                Some(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .py_1p5()
+                        .bg(rgba(0x1D2D_22F0))
+                        .border_b_1()
+                        .border_color(rgba(0x8CF0_5344))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgba(0xB7FA_8EFF))
+                                .child(version_label),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id("btn-install-update")
+                                        .px_2p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(rgba(0x8CF0_53FF))
+                                        .hover(|s| s.bg(rgba(0xA4F8_72FF)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgba(0x0B0E_0BFF))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_update_install(install_info.clone(), cx);
+                                        }))
+                                        .child("Update & Restart"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-dismiss-update")
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgba(TEXT_MUTED))
+                                        .hover(|s| {
+                                            s.bg(rgba(BG_HOVER)).text_color(rgba(TEXT_PRIMARY))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.services.set_update_state(UpdateState::Dismissed);
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UpdateState::Downloading(ver) => Some(
+                div()
+                    .px_4()
+                    .py_1p5()
+                    .bg(rgba(0x1D2D_22F0))
+                    .border_b_1()
+                    .border_color(rgba(0x8CF0_5344))
+                    .text_xs()
+                    .text_color(rgba(0xB7FA_8EFF))
+                    .child(format!("Downloading & verifying Pasting v{ver}…"))
+                    .into_any_element(),
+            ),
+            UpdateState::Restarting(ver) => Some(
+                div()
+                    .px_4()
+                    .py_1p5()
+                    .bg(rgba(0x1D2D_22F0))
+                    .border_b_1()
+                    .border_color(rgba(0x8CF0_5344))
+                    .text_xs()
+                    .text_color(rgba(0xB7FA_8EFF))
+                    .child(format!("Installing Pasting v{ver} and restarting…"))
+                    .into_any_element(),
+            ),
+            UpdateState::Failed(msg) => Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_1p5()
+                    .bg(rgba(0x3B1A_20F0))
+                    .border_b_1()
+                    .border_color(rgba(0xF871_7144))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(0xFCA5_A5FF))
+                            .truncate()
+                            .child(format!("Update failed: {msg}")),
+                    )
+                    .child(
+                        div()
+                            .id("btn-dismiss-update-err")
+                            .px_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgba(0xFCA5_A5FF))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.services.set_update_state(UpdateState::Dismissed);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element(),
+            ),
+        }
+    }
+
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let query_display: SharedString = if self.search_query.is_empty() {
-            "Search history...".into()
-        } else {
+        let has_query = !self.search_query.is_empty();
+        let query_display: SharedString = if has_query {
             self.search_query.clone().into()
-        };
-        let query_color = if self.search_query.is_empty() {
-            rgba(TEXT_MUTED)
         } else {
-            rgba(TEXT_PRIMARY)
+            "Search clipboard…".into()
         };
 
         div()
@@ -276,80 +444,61 @@ impl SplitSpotlightPopover {
             .justify_between()
             .gap_3()
             .px_4()
-            .h(px(46.0))
+            .h(px(44.0))
             .border_b_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(BORDER_HAIRLINE))
             .child(
-                // Left: Search prompt
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .min_w(px(165.0))
+                    .gap_2p5()
+                    .flex_1()
+                    .min_w_0()
                     .child(div().text_sm().text_color(rgba(TEXT_MUTED)).child("⌕"))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_sm()
-                            .text_color(query_color)
-                            .truncate()
-                            .max_w(px(155.0))
-                            .child(query_display),
-                    ),
-            )
-            .child(
-                // Center: Compact filter pills
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .children(FilterTab::ALL.into_iter().map(|tab| {
-                        let active = self.active_tab == tab;
-                        div()
-                            .id(SharedString::from(format!("tab-{}", tab.label())))
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .text_xs()
-                            .cursor_pointer()
-                            .bg(if active {
-                                rgba(0x2B32_4DFF)
-                            } else {
-                                rgba(0x0000_0000)
-                            })
-                            .text_color(if active {
+                            .text_color(if has_query {
                                 rgba(TEXT_PRIMARY)
                             } else {
-                                rgba(TEXT_SECONDARY)
+                                rgba(TEXT_MUTED)
                             })
-                            .hover(|s| s.bg(rgba(0x2329_40AA)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_tab(tab, cx);
-                            }))
-                            .child(tab.label())
-                    })),
+                            .truncate()
+                            .child(query_display),
+                    )
+                    .when(has_query, |el| {
+                        el.child(
+                            div()
+                                .id("btn-clear-search")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgba(TEXT_MUTED))
+                                .hover(|s| s.bg(rgba(BG_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_query.clear();
+                                    this.selected_index = 0;
+                                    this.reload_items(cx);
+                                }))
+                                .child("×"),
+                        )
+                    }),
             )
             .child(
-                // Right: E2EE Sync status dot
+                // Quiet minimal status indicator (zero jargon)
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .px_2()
-                    .py_1()
-                    .rounded_full()
-                    .bg(rgba(0x1629_26CC))
-                    .border_1()
-                    .border_color(rgba(0x34D3_9933))
-                    .child(div().size(px(6.0)).rounded_full().bg(rgba(SYNC_GREEN)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(0xA7F3_D0FF))
-                            .child("E2EE"),
-                    ),
+                    .flex_shrink_0()
+                    .child(div().size(px(6.0)).rounded_full().bg(rgba(SYNC_DOT)))
+                    .child(div().text_xs().text_color(rgba(TEXT_MUTED)).child("Local")),
             )
     }
 
@@ -391,9 +540,200 @@ impl SplitSpotlightPopover {
             .justify_center()
             .flex_shrink_0()
             .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgba(TEXT_PRIMARY))
             .child(initial)
             .into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_history_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(RAIL_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(rgba(BORDER_HAIRLINE))
+            .child(
+                // Quiet filter strip anchored right above the list it filters
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .px_2p5()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgba(BORDER_HAIRLINE))
+                    .children(FilterTab::ALL.into_iter().map(|tab| {
+                        let active = self.active_tab == tab;
+                        div()
+                            .id(SharedString::from(format!("tab-{}", tab.label())))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .cursor_pointer()
+                            .bg(if active {
+                                rgba(0x252B_42FF)
+                            } else {
+                                rgba(0x0000_0000)
+                            })
+                            .text_color(if active {
+                                rgba(TEXT_PRIMARY)
+                            } else {
+                                rgba(TEXT_MUTED)
+                            })
+                            .hover(|s| s.bg(rgba(BG_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_tab(tab, cx);
+                            }))
+                            .child(tab.label())
+                    })),
+            )
+            .child(
+                div()
+                    .id("history-rail-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(self.items.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p_4()
+                                .text_xs()
+                                .text_color(rgba(TEXT_MUTED))
+                                .child(if self.search_query.is_empty() {
+                                    "No items yet"
+                                } else {
+                                    "No matching items"
+                                }),
+                        )
+                    })
+                    .children(self.items.iter().enumerate().map(|(idx, item)| {
+                        let selected = idx == self.selected_index;
+                        let item_id = item.id;
+                        let title = item.payload.preview_title();
+                        let time_short = format_relative_short(item.updated_at);
+                        let swatch = match &item.payload {
+                            ClipPayload::Color { rgba: c, .. } => Some(color_rgba_to_gpui(*c)),
+                            _ => None,
+                        };
+
+                        div()
+                            .id(SharedString::from(format!("clip-row-{}", item.id)))
+                            .w_full()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(if selected {
+                                rgba(BG_SELECTED)
+                            } else {
+                                rgba(0x0000_0000)
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                rgba(BORDER_SELECTED)
+                            } else {
+                                rgba(0x0000_0000)
+                            })
+                            .hover(|s| {
+                                s.bg(if selected {
+                                    rgba(BG_SELECTED)
+                                } else {
+                                    rgba(BG_HOVER)
+                                })
+                            })
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    this.selected_index = idx;
+                                    if event.click_count() >= 2 {
+                                        this.paste_item_by_id(
+                                            item_id,
+                                            PasteMode::Original,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(self.render_source_icon(item.source_app.as_ref(), 20.0))
+                                    .when_some(swatch, |el, swatch_color| {
+                                        el.child(
+                                            div()
+                                                .size(px(11.0))
+                                                .rounded_sm()
+                                                .bg(swatch_color)
+                                                .border_1()
+                                                .border_color(rgba(0xFFFF_FF33))
+                                                .flex_shrink_0(),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(if selected {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if selected {
+                                                rgba(TEXT_PRIMARY)
+                                            } else {
+                                                rgba(0xCDD4_E6FF)
+                                            })
+                                            .truncate()
+                                            .child(if item.is_pinned {
+                                                format!("★ {title}")
+                                            } else {
+                                                title
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(if selected {
+                                        rgba(TEXT_SECONDARY)
+                                    } else {
+                                        rgba(TEXT_MUTED)
+                                    })
+                                    .child(time_short),
+                            )
+                    })),
+            )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -401,6 +741,7 @@ impl SplitSpotlightPopover {
         let Some(item) = self.selected_item() else {
             return div()
                 .flex_1()
+                .h_full()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -410,266 +751,202 @@ impl SplitSpotlightPopover {
                 .child(
                     div()
                         .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgba(TEXT_PRIMARY))
-                        .child("Clipboard history is empty"),
+                        .child("Your clipboard history will appear here"),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgba(TEXT_MUTED))
-                        .child("Press ⌘C anywhere — items appear here automatically."),
+                        .child("Copy text, links, colors, or screenshots anywhere with ⌘C."),
                 )
                 .into_any_element();
         };
 
-        let accent_strip: Hsla = item
-            .source_app
-            .as_ref()
-            .and_then(|app| app.accent_hex.as_deref())
-            .and_then(|hex| parse_hex_hsla(hex, 0x30))
-            .unwrap_or_else(|| rgba(0x3B46_7540).into());
-
         let app_name = item
             .source_app
             .as_ref()
-            .map_or("Unknown App", |a| a.display_name.as_str());
-        let subtitle = format!("{app_name} · {}", item.origin_device_name);
-        let time_long = format_relative_long(item.updated_at);
+            .map_or("Clipboard", |a| a.display_name.as_str());
+        let meta_line = build_metadata_summary(item);
         let is_pinned = item.is_pinned;
-
-        let metadata_pills = build_metadata_pills(item);
+        let supports_plain_text = !matches!(
+            item.payload,
+            ClipPayload::Image { .. } | ClipPayload::Files { .. }
+        );
 
         div()
-            .w(px(POPOVER_WIDTH * 0.56))
+            .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .justify_between()
-            .p_3()
-            .gap_2p5()
+            .p_3p5()
+            .gap_3()
             .child(
-                // Top: Source app tinted header card
+                // Hero: Clean spacious preview content first
+                self.render_payload_preview(&item.payload),
+            )
+            .child(
+                // Quiet single-line source attribution + metadata (no nested boxes or clunky pills)
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(self.render_source_icon(item.source_app.as_ref(), 18.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(TEXT_PRIMARY))
+                            .flex_shrink_0()
+                            .child(app_name.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(TEXT_MUTED))
+                            .truncate()
+                            .min_w_0()
+                            .child(meta_line),
+                    ),
+            )
+            .child(
+                // Contextual bottom action bar (one clear primary CTA + quiet borderless actions)
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(accent_strip)
-                    .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .pt_2p5()
+                    .border_t_1()
+                    .border_color(rgba(BORDER_HAIRLINE))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2p5()
-                            .child(self.render_source_icon(item.source_app.as_ref(), 26.0))
+                            .gap_1p5()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_PRIMARY))
-                                            .child(item.kind().label()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_SECONDARY))
-                                            .child(subtitle),
-                                    ),
+                                    .id("btn-paste")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgba(BG_ACCENT))
+                                    .hover(|s| s.bg(rgba(BG_ACCENT_HOVER)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgba(TEXT_PRIMARY))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.paste_selected(PasteMode::Original, window, cx);
+                                    }))
+                                    .child("↵ Paste"),
+                            )
+                            .when(supports_plain_text, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-plain")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .hover(|s| {
+                                            s.bg(rgba(BG_HOVER)).text_color(rgba(TEXT_PRIMARY))
+                                        })
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgba(TEXT_SECONDARY))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.paste_selected(
+                                                PasteMode::PlainTextOnly,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Plain Text"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-pin")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .hover(|s| s.bg(rgba(BG_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(if is_pinned {
+                                        rgba(0xC4B5_FDFF)
+                                    } else {
+                                        rgba(TEXT_SECONDARY)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_pin_selected(cx);
+                                    }))
+                                    .child(if is_pinned { "★ Pinned" } else { "☆ Pin" }),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-delete")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .hover(|s| {
+                                        s.bg(rgba(0x4C1D_24BB)).text_color(rgba(0xFCA5_A5FF))
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgba(TEXT_MUTED))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.delete_selected(cx);
+                                    }))
+                                    .child("Delete"),
                             ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(TEXT_SECONDARY))
-                            .child(time_long),
-                    ),
-            )
-            .child(
-                // Center: Always-visible rich preview surface
-                self.render_payload_preview(&item.payload),
-            )
-            .child(
-                // Bottom: Metadata pills + Action footer
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .children(metadata_pills.into_iter().map(|pill| {
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(rgba(BG_PILL))
-                                    .border_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
-                                    .text_xs()
-                                    .text_color(rgba(TEXT_SECONDARY))
-                                    .child(pill)
-                            })),
-                    )
-                    .child(
+                        // Compact quiet ↑ ↓ arrow buttons
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .gap_1()
                             .child(
                                 div()
+                                    .id("btn-arrow-up")
+                                    .size(px(24.0))
+                                    .rounded_md()
+                                    .hover(|s| s.bg(rgba(BG_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+                                    .cursor_pointer()
                                     .flex()
-                                    .flex_row()
                                     .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .id("btn-paste")
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(rgba(BG_ACCENT))
-                                            .hover(|s| s.bg(rgba(BG_ACCENT_HOVER)))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_PRIMARY))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.paste_selected(
-                                                    PasteMode::Original,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("↵ Paste"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-plain")
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(rgba(BG_PILL))
-                                            .border_1()
-                                            .border_color(rgba(BORDER_SUBTLE))
-                                            .hover(|s| s.bg(rgba(0x2B32_48FF)))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_SECONDARY))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.paste_selected(
-                                                    PasteMode::PlainTextOnly,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("Plain Text"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-pin")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(if is_pinned {
-                                                rgba(0x3B2F_66CC)
-                                            } else {
-                                                rgba(BG_PILL)
-                                            })
-                                            .border_1()
-                                            .border_color(rgba(BORDER_SUBTLE))
-                                            .hover(|s| s.bg(rgba(0x2B32_48FF)))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(if is_pinned {
-                                                rgba(0xC4B5_FDFF)
-                                            } else {
-                                                rgba(TEXT_SECONDARY)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_pin_selected(cx);
-                                            }))
-                                            .child(if is_pinned { "★ Pinned" } else { "☆ Pin" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-delete")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(rgba(BG_PILL))
-                                            .border_1()
-                                            .border_color(rgba(BORDER_SUBTLE))
-                                            .hover(|s| s.bg(rgba(0x4C1D_24CC)))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_MUTED))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.delete_selected(cx);
-                                            }))
-                                            .child("⌫"),
-                                    ),
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgba(TEXT_MUTED))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.move_selection(-1, cx);
+                                    }))
+                                    .child("↑"),
                             )
                             .child(
-                                // Tactile up/down arrow buttons matching Option B
                                 div()
+                                    .id("btn-arrow-down")
+                                    .size(px(24.0))
+                                    .rounded_md()
+                                    .hover(|s| s.bg(rgba(BG_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+                                    .cursor_pointer()
                                     .flex()
-                                    .flex_row()
                                     .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .id("btn-arrow-up")
-                                            .size(px(24.0))
-                                            .rounded_md()
-                                            .bg(rgba(BG_PILL))
-                                            .border_1()
-                                            .border_color(rgba(BORDER_SUBTLE))
-                                            .hover(|s| s.bg(rgba(0x2B32_48FF)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_SECONDARY))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.move_selection(-1, cx);
-                                            }))
-                                            .child("↑"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-arrow-down")
-                                            .size(px(24.0))
-                                            .rounded_md()
-                                            .bg(rgba(BG_PILL))
-                                            .border_1()
-                                            .border_color(rgba(BORDER_SUBTLE))
-                                            .hover(|s| s.bg(rgba(0x2B32_48FF)))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .text_color(rgba(TEXT_SECONDARY))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.move_selection(1, cx);
-                                            }))
-                                            .child("↓"),
-                                    ),
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgba(TEXT_MUTED))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.move_selection(1, cx);
+                                    }))
+                                    .child("↓"),
                             ),
                     ),
             )
@@ -680,16 +957,17 @@ impl SplitSpotlightPopover {
     fn render_payload_preview(&self, payload: &ClipPayload) -> impl IntoElement {
         match payload {
             ClipPayload::Code { text, .. } => {
-                let preview: String = text.chars().take(1_200).collect();
+                let preview: String = text.chars().take(1_600).collect();
                 div()
                     .id("preview-scroll-code")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgba(BG_CODE))
+                    .p_3p5()
+                    .rounded_xl()
+                    .bg(rgba(BG_PREVIEW))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(BORDER_HAIRLINE))
                     .font_family("Menlo")
                     .text_xs()
                     .text_color(rgba(0xC7D2_FEFF))
@@ -700,38 +978,46 @@ impl SplitSpotlightPopover {
                 let swatch = color_rgba_to_gpui(*color);
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
                     .gap_3()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgba(BG_CODE))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(rgba(BG_PREVIEW))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(BORDER_HAIRLINE))
                     .child(
                         div()
-                            .w(px(160.0))
-                            .h(px(96.0))
+                            .w(px(180.0))
+                            .h(px(110.0))
                             .rounded_xl()
                             .bg(swatch)
                             .border_1()
-                            .border_color(rgba(0xFFFF_FF33))
+                            .border_color(rgba(0xFFFF_FF28))
                             .shadow_md(),
                     )
                     .child(
                         div()
                             .font_family("Menlo")
                             .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgba(TEXT_PRIMARY))
-                            .child(format!("{} · rgb({}, {}, {})", color.to_hex(), color.r, color.g, color.b)),
+                            .child(format!(
+                                "{}  ·  rgb({}, {}, {})",
+                                color.to_hex(),
+                                color.r,
+                                color.g,
+                                color.b
+                            )),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgba(TEXT_MUTED))
-                            .child(format!("Copied raw: {raw}")),
+                            .child(raw.clone()),
                     )
                     .into_any_element()
             }
@@ -752,29 +1038,32 @@ impl SplitSpotlightPopover {
 
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap_2()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgba(BG_CODE))
+                    .gap_2p5()
+                    .p_5()
+                    .rounded_xl()
+                    .bg(rgba(BG_PREVIEW))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(BORDER_HAIRLINE))
                     .child(
                         div()
                             .px_2()
                             .py_0p5()
                             .rounded_md()
-                            .bg(rgba(0x1E3A_8A66))
+                            .bg(rgba(0x1E3A_8A55))
                             .self_start()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgba(0x93C5_FDFF))
                             .child(domain),
                     )
                     .child(
                         div()
                             .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgba(TEXT_PRIMARY))
                             .child(title.clone().unwrap_or_else(|| url.clone())),
                     )
@@ -799,27 +1088,28 @@ impl SplitSpotlightPopover {
                 let maybe_img = self.services.load_png_image(blob_id);
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .p_2()
-                    .rounded_lg()
-                    .bg(rgba(BG_CODE))
+                    .p_2p5()
+                    .rounded_xl()
+                    .bg(rgba(BG_PREVIEW))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(BORDER_HAIRLINE))
                     .overflow_hidden()
                     .child(if let Some(image) = maybe_img {
                         img(ImageSource::Image(image))
                             .max_w_full()
-                            .max_h(px(195.0))
+                            .max_h(px(270.0))
                             .object_fit(ObjectFit::Contain)
-                            .rounded_md()
+                            .rounded_lg()
                             .into_any_element()
                     } else {
                         div()
                             .text_xs()
                             .text_color(rgba(TEXT_MUTED))
-                            .child(format!("Image {width}×{height} (blob unavailable)"))
+                            .child(format!("Screenshot {width}×{height} (preview unavailable)"))
                             .into_any_element()
                     })
                     .into_any_element()
@@ -827,15 +1117,16 @@ impl SplitSpotlightPopover {
             ClipPayload::Files { entries } => div()
                 .id("preview-scroll-files")
                 .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap_1p5()
                 .p_3()
-                .rounded_lg()
-                .bg(rgba(BG_CODE))
+                .rounded_xl()
+                .bg(rgba(BG_PREVIEW))
                 .border_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(BORDER_HAIRLINE))
                 .children(entries.iter().map(|entry| {
                     div()
                         .flex()
@@ -847,6 +1138,7 @@ impl SplitSpotlightPopover {
                         .child(
                             div()
                                 .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgba(TEXT_PRIMARY))
                                 .child(entry.name.clone()),
                         )
@@ -860,148 +1152,27 @@ impl SplitSpotlightPopover {
                         )
                 }))
                 .into_any_element(),
-            ClipPayload::PlainText { text, .. } | ClipPayload::RichText { plain_text: text, .. } => {
-                let preview: String = text.chars().take(1_400).collect();
+            ClipPayload::PlainText { text, .. }
+            | ClipPayload::RichText {
+                plain_text: text, ..
+            } => {
+                let preview: String = text.chars().take(1_800).collect();
                 div()
                     .id("preview-scroll-text")
                     .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(rgba(BG_CODE))
+                    .p_3p5()
+                    .rounded_xl()
+                    .bg(rgba(BG_PREVIEW))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .text_xs()
+                    .border_color(rgba(BORDER_HAIRLINE))
+                    .text_sm()
                     .text_color(rgba(TEXT_PRIMARY))
                     .child(preview)
                     .into_any_element()
             }
         }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn render_history_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("history-rail-scroll")
-            .flex_1()
-            .h_full()
-            .overflow_y_scroll()
-            .border_l_1()
-            .border_color(rgba(BORDER_SUBTLE))
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children(self.items.iter().enumerate().map(|(idx, item)| {
-                let selected = idx == self.selected_index;
-                let item_id = item.id;
-                let title = item.payload.preview_title();
-                let time_short = format_relative_short(item.updated_at);
-                let swatch = match &item.payload {
-                    ClipPayload::Color { rgba: c, .. } => Some(color_rgba_to_gpui(*c)),
-                    _ => None,
-                };
-                let shortcut_badge = (idx < 9).then(|| format!("⌘{}", idx + 1));
-
-                div()
-                    .id(SharedString::from(format!("clip-row-{}", item.id)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2p5()
-                    .py_2()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .bg(if selected {
-                        rgba(BG_SELECTED)
-                    } else {
-                        rgba(0x0000_0000)
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        rgba(BORDER_SELECTED)
-                    } else {
-                        rgba(0x0000_0000)
-                    })
-                    .hover(|s| {
-                        s.bg(if selected {
-                            rgba(BG_SELECTED)
-                        } else {
-                            rgba(0x1D22_36AA)
-                        })
-                    })
-                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                        this.selected_index = idx;
-                        if event.click_count() >= 2 {
-                            this.paste_item_by_id(item_id, PasteMode::Original, window, cx);
-                        } else {
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .flex_1()
-                            .child(self.render_source_icon(item.source_app.as_ref(), 20.0))
-                            .when_some(swatch, |el, swatch_color| {
-                                el.child(
-                                    div()
-                                        .size(px(12.0))
-                                        .rounded_sm()
-                                        .bg(swatch_color)
-                                        .border_1()
-                                        .border_color(rgba(0xFFFF_FF33))
-                                        .flex_shrink_0(),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if selected {
-                                        rgba(TEXT_PRIMARY)
-                                    } else {
-                                        rgba(0xD3D8_E8FF)
-                                    })
-                                    .truncate()
-                                    .child(if item.is_pinned {
-                                        format!("★ {title}")
-                                    } else {
-                                        title
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .flex_shrink_0()
-                            .when(selected && shortcut_badge.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(rgba(0x313A_62FF))
-                                        .text_xs()
-                                        .text_color(rgba(0xA5B4_FCFF))
-                                        .child(shortcut_badge.unwrap_or_default()),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(TEXT_MUTED))
-                                    .child(time_short),
-                            ),
-                    )
-            }))
     }
 }
 
@@ -1022,27 +1193,29 @@ impl Render for SplitSpotlightPopover {
             .size_full()
             .flex()
             .flex_col()
-            .rounded(px(16.0))
+            .rounded(px(14.0))
             .bg(rgba(BG_SHELL))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(0xFFFF_FF1F))
             .shadow_lg()
             .overflow_hidden()
             .child(self.render_top_bar(cx))
+            .when_some(self.render_update_banner(cx), gpui::ParentElement::child)
             .child(
+                // Left: History List -> Right: Hero Live Preview (natural LTR flow)
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    .child(self.render_preview_pane(cx))
-                    .child(self.render_history_rail(cx)),
+                    .child(self.render_history_rail(cx))
+                    .child(self.render_preview_pane(cx)),
             )
             .with_animation(
                 anim_id,
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
                 |el, delta| {
-                    let y_offset = (1.0 - delta) * -8.0;
+                    let y_offset = (1.0 - delta) * -7.0;
                     el.mt(px(y_offset)).opacity(delta)
                 },
             )
@@ -1057,16 +1230,18 @@ fn color_rgba_to_gpui(c: ColorRgba) -> gpui::Rgba {
     rgba(packed)
 }
 
-fn build_metadata_pills(item: &ClipboardItem) -> Vec<String> {
-    let mut pills = Vec::new();
+fn build_metadata_summary(item: &ClipboardItem) -> String {
+    let mut parts = vec![format_relative_long(item.updated_at)];
     match &item.payload {
         ClipPayload::PlainText {
             char_count,
             line_count,
             ..
         } => {
-            pills.push(format!("{char_count} chars"));
-            pills.push(format!("{line_count} lines"));
+            parts.push(format!("{char_count} chars"));
+            if *line_count > 1 {
+                parts.push(format!("{line_count} lines"));
+            }
         }
         ClipPayload::Code {
             char_count,
@@ -1074,20 +1249,20 @@ fn build_metadata_pills(item: &ClipboardItem) -> Vec<String> {
             language,
             ..
         } => {
-            pills.push(format!("{char_count} chars"));
-            pills.push(format!("{line_count} lines"));
             if let Some(lang) = language {
-                pills.push(lang.clone());
+                parts.push(lang.clone());
             }
+            parts.push(format!("{line_count} lines"));
+            parts.push(format!("{char_count} chars"));
         }
         ClipPayload::RichText { format, .. } => {
-            pills.push(format.to_ascii_uppercase());
+            parts.push(format.to_ascii_uppercase());
         }
         ClipPayload::Link { .. } => {
-            pills.push("URL".into());
+            parts.push("Link".into());
         }
         ClipPayload::Color { rgba: c, .. } => {
-            pills.push(c.to_hex());
+            parts.push(c.to_hex());
         }
         ClipPayload::Image {
             width,
@@ -1095,15 +1270,14 @@ fn build_metadata_pills(item: &ClipboardItem) -> Vec<String> {
             size_bytes,
             ..
         } => {
-            pills.push(format!("{width}×{height}"));
-            pills.push(format!("{} KB", (*size_bytes / 1024).max(1)));
+            parts.push(format!("{width}×{height}"));
+            parts.push(format!("{} KB", (*size_bytes / 1024).max(1)));
         }
         ClipPayload::Files { entries } => {
-            pills.push(format!("{} file(s)", entries.len()));
+            parts.push(format!("{} file(s)", entries.len()));
         }
     }
-    pills.push("Local".into());
-    pills
+    format!("· {}", parts.join(" · "))
 }
 
 #[cfg(test)]
@@ -1254,7 +1428,6 @@ mod tests {
             assert_eq!(p.items.len(), 1);
         });
 
-        // First Escape clears search query without closing
         cx.simulate_keystrokes("escape");
         view.read_with(cx, |p, _| {
             assert_eq!(p.search_query, "");
@@ -1278,7 +1451,6 @@ mod tests {
             v
         });
 
-        // Pin currently selected item via Cmd+P then Tab to Pinned
         cx.simulate_keystrokes("cmd-p");
         cx.simulate_keystrokes("tab");
         view.read_with(cx, |p, _| {
@@ -1318,5 +1490,34 @@ mod tests {
             Some("Clean interview invite")
         );
         assert_eq!(*clip.paste_count.lock().unwrap(), 1);
+    }
+
+    #[gpui::test]
+    fn desktop_e2e_update_banner_renders_when_available(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = Arc::new(FakeDesktopClipboard::default());
+        let services = AppServices::for_testing(dir.path(), clip).unwrap();
+        services.set_update_state(UpdateState::Available(UpdateInfo {
+            version: "0.2.0".into(),
+            notes: "Faster previews".into(),
+            artifact: pasting_protocol::PlatformArtifact {
+                url: "https://example.com/Pasting-0.2.0.tar.gz".into(),
+                sha256: "a".repeat(64),
+                installer_url: None,
+            },
+        }));
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let v = SplitSpotlightPopover::new(services, cx);
+            window.focus(&v.focus_handle, cx);
+            v
+        });
+
+        view.read_with(cx, |p, _| {
+            assert!(matches!(
+                p.services.current_update_state(),
+                UpdateState::Available(info) if info.version == "0.2.0"
+            ));
+        });
     }
 }

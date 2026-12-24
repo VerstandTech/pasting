@@ -17,6 +17,7 @@ pasting-application = { workspace = true }
 pasting-domain = { workspace = true }
 pasting-infra-local = { workspace = true }
 pasting-platform-macos = { workspace = true }
+pasting-protocol = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

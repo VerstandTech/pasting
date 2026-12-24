@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pasting
+GenericName=Clipboard Manager
+Comment=Compact native cross-device E2EE clipboard manager
+Exec=pasting-desktop
+Icon=pasting
+Categories=Utility;
+Terminal=false
+StartupNotify=false

@@ -10,12 +10,18 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+axum = { workspace = true }
 chrono = { workspace = true }
 cucumber = { workspace = true }
+hex = { workspace = true }
 pasting-application = { workspace = true }
 pasting-domain = { workspace = true }
 pasting-infra-local = { workspace = true }
 pasting-protocol = { workspace = true }
+pasting-server = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 

@@ -12,15 +12,18 @@ workspace = true
 argon2 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 chrono = { workspace = true }
+hex = { workspace = true }
 hkdf = { workspace = true }
+pasting-application = { workspace = true }
 pasting-domain = { workspace = true }
+pasting-protocol = { workspace = true }
 rand = { workspace = true }
+reqwest = { workspace = true }
 rusqlite = { workspace = true }
+semver = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-pasting-application = { workspace = true }
-pasting-protocol = { workspace = true }
 tempfile = { workspace = true }
