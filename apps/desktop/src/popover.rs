@@ -6,7 +6,7 @@ use gpui::{
     IntoElement, KeyDownEvent, ObjectFit, SharedString, Window, div, ease_out_quint, img,
     prelude::*, px, rgba,
 };
-use pasting_application::PasteMode;
+use pasting_application::{PasteMode, classify_text};
 use pasting_domain::{ClipPayload, ClipboardItem, ColorRgba, SourceApp};
 use pasting_infra_local::{
     UpdateInfo, UpdateState, apply_verified_update, download_and_verify_artifact,
@@ -810,10 +810,7 @@ impl SplitSpotlightPopover {
                         let item_id = item.id;
                         let title = item.payload.preview_title();
                         let time_short = format_relative_short(item.updated_at);
-                        let swatch = match &item.payload {
-                            ClipPayload::Color { rgba: c, .. } => Some(color_rgba_to_gpui(*c)),
-                            _ => None,
-                        };
+                        let swatch = extract_color_rgba(&item.payload).map(color_rgba_to_gpui);
 
                         div()
                             .id(SharedString::from(format!("clip-row-{}", item.id)))
@@ -1241,6 +1238,11 @@ impl SplitSpotlightPopover {
         let p = theme.palette;
         let m = theme.metrics;
 
+        // Upgrade legacy HTML/PlainText color entries already stored in SQLite into the Color Swatch Card
+        if let Some(color) = extract_color_rgba(payload) {
+            return render_color_swatch_card(color, theme, cx).into_any_element();
+        }
+
         match payload {
             ClipPayload::Code { text, .. } => {
                 let preview: String = text.chars().take(1_600).collect();
@@ -1299,88 +1301,7 @@ impl SplitSpotlightPopover {
                     .into_any_element()
             }
             ClipPayload::Color { rgba: color, .. } => {
-                // Concept 2's Color Swatch Hero Card: large luminous rounded swatch + centered HEX + clickable RGB / HSL / OKLCH chips
-                let swatch = color_rgba_to_gpui(*color);
-                let hex_label = color.to_hex();
-                let rgb_chip = format_rgb_chip(*color);
-                let hsl_chip = format_hsl_chip(*color);
-                let oklch_chip = format_oklch_chip(*color);
-                let rgb_css = format_rgb_css(*color);
-                let hsl_css = format_hsl_css(*color);
-                let oklch_css = format_oklch_css(*color);
-
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .gap_3()
-                    .p_3p5()
-                    .rounded(px(m.card_radius))
-                    .bg(Theme::color(p.preview_card_bg))
-                    .border_1()
-                    .border_color(Theme::color(p.preview_card_border))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex_1()
-                            .min_h(px(120.0))
-                            .rounded(px((m.card_radius - 2.0).max(6.0)))
-                            .bg(swatch)
-                            .border_1()
-                            .border_color(Theme::color(p.border_hairline))
-                            .shadow_sm(),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .font_family(m.mono_font)
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Theme::color(p.text_primary))
-                                    .child(hex_label),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap_1p5()
-                                    .child(render_color_chip(
-                                        "chip-color-rgb",
-                                        rgb_chip,
-                                        "RGB",
-                                        rgb_css,
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(render_color_chip(
-                                        "chip-color-hsl",
-                                        hsl_chip,
-                                        "HSL",
-                                        hsl_css,
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(render_color_chip(
-                                        "chip-color-oklch",
-                                        oklch_chip,
-                                        "OKLCH",
-                                        oklch_css,
-                                        theme,
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    .into_any_element()
+                render_color_swatch_card(*color, theme, cx).into_any_element()
             }
             ClipPayload::Link {
                 url,
@@ -1564,6 +1485,109 @@ impl SplitSpotlightPopover {
     }
 }
 
+fn extract_color_rgba(payload: &ClipPayload) -> Option<ColorRgba> {
+    match payload {
+        ClipPayload::Color { rgba, .. } => Some(*rgba),
+        ClipPayload::PlainText { text, .. }
+        | ClipPayload::RichText {
+            plain_text: text, ..
+        } => match classify_text(text) {
+            ClipPayload::Color { rgba, .. } => Some(rgba),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn render_color_swatch_card(
+    color: ColorRgba,
+    theme: Theme,
+    cx: &mut Context<SplitSpotlightPopover>,
+) -> impl IntoElement {
+    let p = theme.palette;
+    let m = theme.metrics;
+    let swatch = color_rgba_to_gpui(color);
+    let hex_label = color.to_hex();
+    let rgb_chip = format_rgb_chip(color);
+    let hsl_chip = format_hsl_chip(color);
+    let oklch_chip = format_oklch_chip(color);
+    let rgb_css = format_rgb_css(color);
+    let hsl_css = format_hsl_css(color);
+    let oklch_css = format_oklch_css(color);
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap_3()
+        .p_3p5()
+        .rounded(px(m.card_radius))
+        .bg(Theme::color(p.preview_card_bg))
+        .border_1()
+        .border_color(Theme::color(p.preview_card_border))
+        .child(
+            div()
+                .w_full()
+                .flex_1()
+                .min_h(px(120.0))
+                .rounded(px((m.card_radius - 2.0).max(6.0)))
+                .bg(swatch)
+                .border_1()
+                .border_color(Theme::color(p.border_hairline))
+                .shadow_sm(),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    div()
+                        .font_family(m.mono_font)
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Theme::color(p.text_primary))
+                        .child(hex_label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .child(render_color_chip(
+                            "chip-color-rgb",
+                            rgb_chip,
+                            "RGB",
+                            rgb_css,
+                            theme,
+                            cx,
+                        ))
+                        .child(render_color_chip(
+                            "chip-color-hsl",
+                            hsl_chip,
+                            "HSL",
+                            hsl_css,
+                            theme,
+                            cx,
+                        ))
+                        .child(render_color_chip(
+                            "chip-color-oklch",
+                            oklch_chip,
+                            "OKLCH",
+                            oklch_css,
+                            theme,
+                            cx,
+                        )),
+                ),
+        )
+}
+
 fn render_color_chip(
     id: &'static str,
     display: String,
@@ -1664,6 +1688,10 @@ fn color_rgba_to_gpui(c: ColorRgba) -> gpui::Rgba {
 
 fn build_metadata_summary(item: &ClipboardItem) -> String {
     let mut parts = vec![format_relative_long(item.updated_at)];
+    if extract_color_rgba(&item.payload).is_some() {
+        parts.push("Color Swatch".into());
+        return format!("· {}", parts.join(" · "));
+    }
     match &item.payload {
         ClipPayload::PlainText {
             char_count,

@@ -185,6 +185,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-artifacts
           merge-multiple: true
 
