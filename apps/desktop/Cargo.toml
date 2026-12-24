@@ -9,8 +9,17 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+chrono = { workspace = true }
+dirs = { workspace = true }
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
 pasting-application = { workspace = true }
 pasting-domain = { workspace = true }
 pasting-infra-local = { workspace = true }
 pasting-platform-macos = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }

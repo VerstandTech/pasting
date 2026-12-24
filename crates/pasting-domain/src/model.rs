@@ -563,4 +563,52 @@ mod tests {
         assert!(local.merge_remote(remote));
         assert!(local.is_pinned);
     }
+
+    #[test]
+    fn payload_previews_referenced_blobs_and_collection_validation() {
+        let img_blob = BlobId::from_bytes(b"png-bytes");
+        let icon_blob = BlobId::from_bytes(b"icon-bytes");
+        let dev = DeviceId::new("mac").unwrap();
+        let now = Utc::now();
+        let hlc = HlcTimestamp::new(1_000, 0, dev.clone());
+
+        let mut item = ClipboardItem::capture(
+            ContentHash::from_bytes(b"png-bytes"),
+            ClipPayload::Image {
+                blob_id: img_blob.clone(),
+                thumb_blob_id: None,
+                width: 800,
+                height: 600,
+                mime_type: "image/png".into(),
+                size_bytes: 12_345,
+            },
+            Some(SourceApp {
+                bundle_id: "com.figma.Desktop".into(),
+                display_name: "Figma".into(),
+                icon_blob_id: Some(icon_blob.clone()),
+                accent_hex: Some("#A259FF".into()),
+            }),
+            dev.clone(),
+            "Mac",
+            now,
+            hlc.clone(),
+        );
+
+        assert!(item.payload.preview_title().contains("800×600"));
+        assert_eq!(item.referenced_blobs(), vec![img_blob, icon_blob]);
+
+        assert!(Collection::new("   ", "#fff", 0, now, hlc.clone()).is_err());
+        let mut col = Collection::new("Useful Links", "#3B82F6", 0, now, hlc.clone()).unwrap();
+        assert!(col.rename("Design Refs", now, hlc.clone()).is_ok());
+        assert!(col.rename("", now, hlc.clone()).is_err());
+
+        assert!(item.assign_collection(col.id, now, hlc.clone()));
+        assert!(!item.assign_collection(col.id, now, hlc.clone()));
+        assert!(item.remove_collection(col.id, now, hlc.clone()));
+
+        item.soft_delete(now, HlcTimestamp::new(2_000, 0, dev.clone()));
+        assert!(item.is_deleted());
+        col.soft_delete(now, HlcTimestamp::new(2_001, 0, dev));
+        assert!(col.deleted_at.is_some());
+    }
 }

@@ -275,4 +275,24 @@ mod tests {
         let valid = ContentHash::from_bytes(b"hello pasting");
         assert!(ContentHash::from_hex(valid.as_str()).is_ok());
     }
+
+    #[test]
+    fn hlc_observe_advances_past_remote_clock_and_validates_ids() {
+        let local_dev = DeviceId::new("macbook").unwrap();
+        let remote_dev = DeviceId::new("pixel").unwrap();
+        let local = HlcTimestamp::new(1_000, 2, local_dev.clone());
+        let remote = HlcTimestamp::new(5_000, 4, remote_dev);
+
+        let observed = HlcTimestamp::observe(Some(&local), &remote, 2_000, local_dev);
+        assert!(observed > remote);
+        assert_eq!(observed.wall_ms, 5_000);
+        assert_eq!(observed.logical, 5);
+
+        assert!(DeviceId::new("   ").is_err());
+        assert!(DeviceId::new("x".repeat(129)).is_err());
+        assert!(ItemId::parse("not-a-uuid").is_err());
+        assert!(CollectionId::parse("not-a-uuid").is_err());
+        assert_eq!(ColorRgba::new(99, 102, 241, 255).to_hex(), "#6366F1");
+        assert_eq!(ColorRgba::new(99, 102, 241, 128).to_hex(), "#6366F180");
+    }
 }

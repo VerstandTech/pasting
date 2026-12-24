@@ -77,3 +77,26 @@ impl BlobStore for FsBlobStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_deduplicates_reads_and_deletes_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBlobStore::open(dir.path()).unwrap();
+
+        let id1 = store.put(b"hello blob").unwrap();
+        let id2 = store.put(b"hello blob").unwrap();
+        assert_eq!(id1, id2);
+        assert!(store.exists(&id1).unwrap());
+        assert_eq!(store.get(&id1).unwrap().as_deref(), Some(b"hello blob".as_slice()));
+
+        store.delete(&id1).unwrap();
+        assert!(!store.exists(&id1).unwrap());
+        assert!(store.get(&id1).unwrap().is_none());
+        // Deleting missing blob is idempotent
+        store.delete(&id1).unwrap();
+    }
+}

@@ -9,7 +9,3 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-pasting-protocol = { workspace = true }
-pasting-server-app = { workspace = true }
-pasting-server-infra = { workspace = true }
-tracing = { workspace = true }

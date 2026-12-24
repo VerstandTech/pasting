@@ -187,3 +187,181 @@ impl CaptureClipUseCase {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use chrono::{DateTime, Utc};
+    use pasting_domain::ports::{
+        BlobStore, Clock, HistoryFilter, ItemRepository, OutboxRepository,
+    };
+    use pasting_domain::{
+        BlobId, ClipKind, ClipboardItem, ContentHash, DeviceId, DomainResult, FileEntry,
+        HlcTimestamp, ItemId, OutboxEntityKind, OutboxEntry, OutboxOperation, PrivacyPolicy,
+        RawClipboardCapture, SyncCursor,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemRepo {
+        items: Mutex<HashMap<ItemId, ClipboardItem>>,
+        blobs: Mutex<HashMap<BlobId, Vec<u8>>>,
+        outbox: Mutex<Vec<OutboxEntry>>,
+    }
+
+    impl ItemRepository for MemRepo {
+        fn save(&self, item: &ClipboardItem) -> DomainResult<()> {
+            self.items.lock().unwrap().insert(item.id, item.clone());
+            Ok(())
+        }
+        fn find_by_id(&self, id: ItemId) -> DomainResult<Option<ClipboardItem>> {
+            Ok(self.items.lock().unwrap().get(&id).cloned())
+        }
+        fn find_active_by_hash(&self, hash: &ContentHash) -> DomainResult<Option<ClipboardItem>> {
+            Ok(self
+                .items
+                .lock()
+                .unwrap()
+                .values()
+                .find(|i| !i.is_deleted() && &i.content_hash == hash)
+                .cloned())
+        }
+        fn search(&self, _filter: &HistoryFilter) -> DomainResult<Vec<ClipboardItem>> {
+            Ok(self.items.lock().unwrap().values().cloned().collect())
+        }
+        fn prune_unpinned_older_than(&self, _max_items: usize) -> DomainResult<usize> {
+            Ok(0)
+        }
+    }
+
+    impl BlobStore for MemRepo {
+        fn put(&self, bytes: &[u8]) -> DomainResult<BlobId> {
+            let id = BlobId::from_bytes(bytes);
+            self.blobs.lock().unwrap().insert(id.clone(), bytes.to_vec());
+            Ok(id)
+        }
+        fn get(&self, id: &BlobId) -> DomainResult<Option<Vec<u8>>> {
+            Ok(self.blobs.lock().unwrap().get(id).cloned())
+        }
+        fn exists(&self, id: &BlobId) -> DomainResult<bool> {
+            Ok(self.blobs.lock().unwrap().contains_key(id))
+        }
+        fn delete(&self, id: &BlobId) -> DomainResult<()> {
+            self.blobs.lock().unwrap().remove(id);
+            Ok(())
+        }
+    }
+
+    impl OutboxRepository for MemRepo {
+        fn enqueue(
+            &self,
+            entity_kind: OutboxEntityKind,
+            entity_id: &str,
+            operation: OutboxOperation,
+            payload_json: &str,
+            hlc: &HlcTimestamp,
+            now: DateTime<Utc>,
+        ) -> DomainResult<()> {
+            let mut ob = self.outbox.lock().unwrap();
+            let id = i64::try_from(ob.len()).unwrap_or(0) + 1;
+            ob.push(OutboxEntry {
+                id,
+                entity_kind,
+                entity_id: entity_id.to_string(),
+                operation,
+                payload_json: payload_json.to_string(),
+                hlc: hlc.clone(),
+                created_at: now,
+            });
+            Ok(())
+        }
+        fn pending(&self, limit: usize) -> DomainResult<Vec<OutboxEntry>> {
+            Ok(self.outbox.lock().unwrap().iter().take(limit).cloned().collect())
+        }
+        fn mark_acked(&self, _ids: &[i64]) -> DomainResult<()> {
+            Ok(())
+        }
+        fn get_sync_cursor(&self) -> DomainResult<SyncCursor> {
+            Ok(SyncCursor(0))
+        }
+        fn set_sync_cursor(&self, _cursor: SyncCursor) -> DomainResult<()> {
+            Ok(())
+        }
+    }
+
+    struct StaticClock;
+    impl Clock for StaticClock {
+        fn now(&self) -> DateTime<Utc> {
+            Utc::now()
+        }
+    }
+
+    #[test]
+    fn enforces_priority_and_size_caps() {
+        let mem = Arc::new(MemRepo::default());
+        let policy = PrivacyPolicy {
+            max_text_bytes: 32,
+            max_image_bytes: 8,
+            ..PrivacyPolicy::default()
+        };
+
+        let uc = CaptureClipUseCase::new(
+            mem.clone(),
+            mem.clone(),
+            mem.clone(),
+            Arc::new(StaticClock),
+            DeviceContext {
+                device_id: DeviceId::new("dev-1").unwrap(),
+                device_name: "Mac".into(),
+            },
+            policy,
+        );
+
+        // Oversized text ignored
+        let oversized = uc
+            .execute(RawClipboardCapture {
+                plain_text: Some("x".repeat(64)),
+                rich_bytes: None,
+                image_png: None,
+                files: vec![],
+                source_app: None,
+                pasteboard_markers: vec![],
+            })
+            .unwrap();
+        assert_eq!(oversized, CaptureOutcome::Ignored);
+
+        // Oversized image ignored
+        let oversized_img = uc
+            .execute(RawClipboardCapture {
+                plain_text: None,
+                rich_bytes: None,
+                image_png: Some((vec![0u8; 16], 10, 10)),
+                files: vec![],
+                source_app: None,
+                pasteboard_markers: vec![],
+            })
+            .unwrap();
+        assert_eq!(oversized_img, CaptureOutcome::Ignored);
+
+        // Files take precedence over plain text
+        let files_outcome = uc
+            .execute(RawClipboardCapture {
+                plain_text: Some("fallback".into()),
+                rich_bytes: None,
+                image_png: None,
+                files: vec![FileEntry {
+                    name: "spec.pdf".into(),
+                    path: "/tmp/spec.pdf".into(),
+                    size_bytes: Some(1024),
+                    mime_type: None,
+                }],
+                source_app: None,
+                pasteboard_markers: vec![],
+            })
+            .unwrap();
+        assert!(matches!(files_outcome, CaptureOutcome::Captured(i) if i.kind() == ClipKind::Files));
+    }
+}

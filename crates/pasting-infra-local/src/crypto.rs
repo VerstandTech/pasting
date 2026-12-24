@@ -131,5 +131,13 @@ mod tests {
                 .decrypt(&nonce, &ciphertext, b"pasting:v1:user-42:item-OTHER")
                 .is_err()
         );
+
+        // Wrong key must fail authentication
+        let other_bundle = DerivedKeyBundle::from_passphrase(b"different-passphrase", salt).unwrap();
+        let other_crypto = XChaCha20Crypto::new("key-v1", other_bundle.payload_key);
+        assert!(other_crypto.decrypt(&nonce, &ciphertext, aad).is_err());
+
+        // Short salt rejected
+        assert!(DerivedKeyBundle::from_passphrase(b"pass", b"short").is_err());
     }
 }

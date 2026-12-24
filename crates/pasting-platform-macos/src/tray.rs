@@ -1,0 +1,235 @@
+#[cfg(not(target_os = "macos"))]
+use std::sync::Arc;
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use pasting_domain::DomainResult;
+
+/// Top-left screen coordinate anchor (GPUI coordinates: origin at top-left of primary screen)
+/// pointing directly beneath the macOS menu bar tray icon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayAnchor {
+    pub center_x: f64,
+    pub bottom_y: f64,
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::cell::OnceCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSImage, NSScreen, NSStatusBar, NSStatusItem,
+        NSVariableStatusItemLength, NSWindowCollectionBehavior,
+    };
+    use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
+    use pasting_domain::{DomainError, DomainResult};
+
+    use super::TrayAnchor;
+
+    pub struct TrayHandlerIvars {
+        clicked: OnceCell<Arc<AtomicBool>>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "PastingStatusBarHandler"]
+        #[ivars = TrayHandlerIvars]
+        pub struct StatusBarHandler;
+
+        unsafe impl NSObjectProtocol for StatusBarHandler {}
+
+        impl StatusBarHandler {
+            #[unsafe(method(onStatusBarClick:))]
+            fn on_status_bar_click(&self, _sender: *mut AnyObject) {
+                if let Some(flag) = self.ivars().clicked.get() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    );
+
+    impl StatusBarHandler {
+        fn new(mtm: MainThreadMarker, clicked: Arc<AtomicBool>) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(TrayHandlerIvars {
+                clicked: OnceCell::new(),
+            });
+            let obj: Retained<Self> = unsafe { msg_send![super(this), init] };
+            let _ = obj.ivars().clicked.set(clicked);
+            obj
+        }
+    }
+
+    pub struct MacOsTrayInner {
+        status_item: Retained<NSStatusItem>,
+        _handler: Retained<StatusBarHandler>,
+        clicked: Arc<AtomicBool>,
+    }
+
+    impl MacOsTrayInner {
+        pub fn new() -> DomainResult<Self> {
+            let mtm = MainThreadMarker::new().ok_or_else(|| {
+                DomainError::Platform("MacOsTray must be created on the main thread".into())
+            })?;
+
+            let clicked = Arc::new(AtomicBool::new(false));
+            let handler = StatusBarHandler::new(mtm, clicked.clone());
+
+            let status_bar = NSStatusBar::systemStatusBar();
+            let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
+
+            if let Some(button) = status_item.button(mtm) {
+                let symbol_name = NSString::from_str("doc.on.clipboard");
+                let desc = NSString::from_str("Pasting Clipboard Manager");
+                if let Some(img) =
+                    NSImage::imageWithSystemSymbolName_accessibilityDescription(&symbol_name, Some(&desc))
+                {
+                    img.setTemplate(true);
+                    button.setImage(Some(&img));
+                } else {
+                    let fallback = NSString::from_str("P");
+                    button.setTitle(&fallback);
+                }
+
+                unsafe {
+                    button.setTarget(Some(&handler));
+                    button.setAction(Some(sel!(onStatusBarClick:)));
+                }
+            }
+
+            Ok(Self {
+                status_item,
+                _handler: handler,
+                clicked,
+            })
+        }
+
+        pub fn take_clicked(&self) -> bool {
+            self.clicked.swap(false, Ordering::SeqCst)
+        }
+
+        pub fn anchor_point(&self) -> Option<TrayAnchor> {
+            let mtm = MainThreadMarker::new()?;
+            let button = self.status_item.button(mtm)?;
+            let window = button.window()?;
+            let frame = window.frame();
+
+            // Convert AppKit bottom-left screen coordinates to GPUI top-left coordinates
+            let primary_height = NSScreen::screens(mtm)
+                .firstObject()
+                .map_or(900.0, |screen| screen.frame().size.height);
+
+            let center_x = frame.origin.x + (frame.size.width / 2.0);
+            let bottom_y = (primary_height - frame.origin.y).max(28.0);
+
+            Some(TrayAnchor { center_x, bottom_y })
+        }
+    }
+
+    pub fn configure_app_as_accessory() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        }
+    }
+
+    /// Configures the current GPUI popover window to float cleanly above all spaces & full-screen apps.
+    pub fn configure_front_window_as_popover() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            let windows = app.windows();
+            for win in &windows {
+                // Floating utility level above normal windows & full-screen apps
+                win.setLevel(25); // NSStatusWindowLevel
+                win.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary
+                        | NSWindowCollectionBehavior::Transient,
+                );
+                win.setHasShadow(true);
+            }
+        }
+    }
+
+    /// Hides Pasting cleanly so macOS immediately restores keyboard focus to the previous app
+    /// before synthetic `Cmd+V` runs.
+    pub fn hide_app_to_restore_previous_focus() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            app.hide(None);
+        }
+    }
+}
+
+/// Native macOS menu bar tray icon (`NSStatusItem`) with click detection & screen anchor coords.
+pub struct MacOsTray {
+    #[cfg(target_os = "macos")]
+    inner: imp::MacOsTrayInner,
+    #[cfg(not(target_os = "macos"))]
+    _clicked: Arc<AtomicBool>,
+}
+
+impl MacOsTray {
+    #[cfg(target_os = "macos")]
+    pub fn new() -> DomainResult<Self> {
+        Ok(Self {
+            inner: imp::MacOsTrayInner::new()?,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn new() -> DomainResult<Self> {
+        Ok(Self {
+            _clicked: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn take_clicked(&self) -> bool {
+        self.inner.take_clicked()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn take_clicked(&self) -> bool {
+        self._clicked.swap(false, Ordering::SeqCst)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn anchor_point(&self) -> Option<TrayAnchor> {
+        self.inner.anchor_point()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn anchor_point(&self) -> Option<TrayAnchor> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn hide_app_to_restore_focus() {
+        imp::hide_app_to_restore_previous_focus();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn hide_app_to_restore_focus() {}
+}
+
+#[cfg(target_os = "macos")]
+pub fn configure_app_as_accessory() {
+    imp::configure_app_as_accessory();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn configure_app_as_accessory() {}
+
+#[cfg(target_os = "macos")]
+pub fn configure_front_window_as_popover() {
+    imp::configure_front_window_as_popover();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn configure_front_window_as_popover() {}

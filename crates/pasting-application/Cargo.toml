@@ -13,4 +13,3 @@ chrono = { workspace = true }
 pasting-domain = { workspace = true }
 pasting-protocol = { workspace = true }
 serde_json = { workspace = true }
-tracing = { workspace = true }

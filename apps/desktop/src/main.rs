@@ -1,3 +1,294 @@
+mod popover;
+mod state;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    App, Bounds, Entity, Focusable, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, point, prelude::*, px, size,
+};
+use gpui_platform::application;
+use pasting_application::CaptureOutcome;
+use pasting_platform_macos::{
+    GlobalHotkeyBridge, MacOsTray, TrayAnchor, configure_app_as_accessory,
+    configure_front_window_as_popover,
+};
+
+use crate::popover::{POPOVER_HEIGHT, POPOVER_WIDTH, SplitSpotlightPopover};
+use crate::state::AppServices;
+
+fn compute_top_right_bounds(tray: &MacOsTray, cx: &App) -> Bounds<gpui::Pixels> {
+    let display_bounds = cx.primary_display().map_or_else(
+        || Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1440.0), px(900.0)),
+        },
+        |d| d.bounds(),
+    );
+    compute_bounds_from_anchor(display_bounds, tray.anchor_point())
+}
+
+fn compute_bounds_from_anchor(
+    display_bounds: Bounds<gpui::Pixels>,
+    anchor: Option<TrayAnchor>,
+) -> Bounds<gpui::Pixels> {
+    let screen_w = f32::from(display_bounds.size.width);
+    let screen_x = f32::from(display_bounds.origin.x);
+    let margin = 12.0_f32;
+
+    let (origin_x, origin_y) = if let Some(anchor) = anchor {
+        #[allow(clippy::cast_possible_truncation)]
+        let ideal_x = (anchor.center_x as f32) - (POPOVER_WIDTH * 0.72);
+        let min_x = screen_x + margin;
+        let max_x = (screen_x + screen_w - POPOVER_WIDTH - margin).max(min_x);
+        #[allow(clippy::cast_possible_truncation)]
+        let top_y = (anchor.bottom_y as f32) + 8.0;
+        (ideal_x.clamp(min_x, max_x), top_y)
+    } else {
+        let right_x = (screen_x + screen_w - POPOVER_WIDTH - margin).max(screen_x + margin);
+        (right_x, 38.0)
+    };
+
+    Bounds {
+        origin: point(px(origin_x), px(origin_y)),
+        size: size(px(POPOVER_WIDTH), px(POPOVER_HEIGHT)),
+    }
+}
+
 fn main() {
-    println!("Pasting Desktop (GPUI Split Spotlight Popover) — Phase 3 entrypoint");
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "pasting=info,info".into()),
+        )
+        .init();
+
+    let services = match AppServices::initialize() {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!("Failed to initialize Pasting services: {err}");
+            return;
+        }
+    };
+
+    application().run(move |cx: &mut App| {
+        configure_app_as_accessory();
+
+        let tray = match MacOsTray::new() {
+            Ok(t) => Rc::new(t),
+            Err(err) => {
+                tracing::error!("Failed to create macOS menu bar tray icon: {err}");
+                return;
+            }
+        };
+
+        let hotkey = match GlobalHotkeyBridge::register_cmd_shift_v() {
+            Ok(h) => Rc::new(h),
+            Err(err) => {
+                tracing::warn!("Could not register global Cmd+Shift+V hotkey: {err}");
+                return;
+            }
+        };
+
+        // Keep tray & hotkey alive and manage open/close popover window cleanly
+        let active_window: Rc<RefCell<Option<WindowHandle<SplitSpotlightPopover>>>> =
+            Rc::new(RefCell::new(None));
+        let active_view: Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>> =
+            Rc::new(RefCell::new(None));
+
+        // Open immediately on first launch so user sees the top-right Split Spotlight Popover
+        open_popover(&services, &tray, &active_window, &active_view, cx);
+
+        // Background loop 1: Poll global Cmd+Shift+V hotkey and tray icon clicks (35ms)
+        let services_hk = services.clone();
+        let tray_hk = tray.clone();
+        let hotkey_hk = hotkey.clone();
+        let win_hk = active_window.clone();
+        let view_hk = active_view.clone();
+
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(35))
+                    .await;
+
+                let triggered = hotkey_hk.poll_triggered() || tray_hk.take_clicked();
+                if triggered {
+                    cx.update(|cx| {
+                        toggle_popover(&services_hk, &tray_hk, &win_hk, &view_hk, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+
+        // Background loop 2: Watch NSPasteboard changeCount (180ms) and capture automatically
+        let services_clip = services.clone();
+        let view_clip = active_view.clone();
+        let mut last_change_count = services_clip
+            .clipboard
+            .as_ref()
+            .map_or(0, |c| c.change_count());
+
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+
+                let Some(clip_adapter) = services_clip.clipboard.as_ref() else {
+                    continue;
+                };
+                let current = clip_adapter.change_count();
+                if current != last_change_count {
+                    last_change_count = current;
+                    if clip_adapter.is_self_write(current) {
+                        continue;
+                    }
+
+                    match services_clip.capture_current_clipboard() {
+                        Ok(CaptureOutcome::Captured(item) | CaptureOutcome::Deduplicated(item)) => {
+                            tracing::info!(
+                                id = %item.id,
+                                kind = ?item.kind(),
+                                app = ?item.source_app.as_ref().map(|a| &a.display_name),
+                                "captured clipboard entry"
+                            );
+                            cx.update(|cx| {
+                                if let Some(view) = view_clip.borrow().as_ref() {
+                                    view.update(cx, |popover, cx| {
+                                        popover.reload_items(cx);
+                                    });
+                                }
+                            });
+                        }
+                        Ok(CaptureOutcome::Ignored) => {}
+                        Err(err) => {
+                            tracing::warn!("clipboard capture error: {err}");
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+    });
+}
+
+fn toggle_popover(
+    services: &Arc<AppServices>,
+    tray: &Rc<MacOsTray>,
+    active_window: &Rc<RefCell<Option<WindowHandle<SplitSpotlightPopover>>>>,
+    active_view: &Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>>,
+    cx: &mut App,
+) {
+    if let Some(handle) = active_window.borrow_mut().take() {
+        *active_view.borrow_mut() = None;
+        let _ = handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+        MacOsTray::hide_app_to_restore_focus();
+        return;
+    }
+    open_popover(services, tray, active_window, active_view, cx);
+}
+
+fn open_popover(
+    services: &Arc<AppServices>,
+    tray: &Rc<MacOsTray>,
+    active_window: &Rc<RefCell<Option<WindowHandle<SplitSpotlightPopover>>>>,
+    active_view: &Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>>,
+    cx: &mut App,
+) {
+    let bounds = compute_top_right_bounds(tray, cx);
+    let services_clone = services.clone();
+    let win_slot = active_window.clone();
+    let view_slot = active_view.clone();
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Blurred,
+        ..Default::default()
+    };
+
+    let task = cx.open_window(options, move |window, cx| {
+        let win_slot_blur = win_slot.clone();
+        let view_slot_blur = view_slot.clone();
+
+        let view = cx.new(|cx| {
+            // Auto-dismiss popover cleanly when user clicks outside into another app
+            cx.observe_window_activation(window, move |_this, window, _cx| {
+                if !window.is_window_active() {
+                    *win_slot_blur.borrow_mut() = None;
+                    *view_slot_blur.borrow_mut() = None;
+                    window.remove_window();
+                }
+            })
+            .detach();
+
+            SplitSpotlightPopover::new(services_clone, cx)
+        });
+
+        let focus = view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        view
+    });
+
+    let win_slot_ready = active_window.clone();
+    let view_slot_ready = active_view.clone();
+
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = task.await {
+            cx.update(|cx| {
+                configure_front_window_as_popover();
+                cx.activate(true);
+                if let Ok(entity) = handle.entity(cx) {
+                    *view_slot_ready.borrow_mut() = Some(entity);
+                }
+                let _ = handle.update(cx, |view, window, cx| {
+                    view.on_reopen(window, cx);
+                });
+                *win_slot_ready.borrow_mut() = Some(handle);
+            });
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_right_bounds_clamps_within_display_margins() {
+        let macbook_air = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1280.0), px(800.0)),
+        };
+
+        // Far-right tray icon must clamp cleanly inside the right margin
+        let clamped = compute_bounds_from_anchor(
+            macbook_air,
+            Some(TrayAnchor {
+                center_x: 1260.0,
+                bottom_y: 28.0,
+            }),
+        );
+        assert!((f32::from(clamped.origin.x) - (1280.0 - POPOVER_WIDTH - 12.0)).abs() < 0.01);
+        assert!((f32::from(clamped.origin.y) - 36.0).abs() < 0.01);
+
+        // Fallback without tray anchor hugs top-right
+        let fallback = compute_bounds_from_anchor(macbook_air, None);
+        assert!((f32::from(fallback.origin.x) - (1280.0 - POPOVER_WIDTH - 12.0)).abs() < 0.01);
+        assert!((f32::from(fallback.origin.y) - 38.0).abs() < 0.01);
+    }
 }

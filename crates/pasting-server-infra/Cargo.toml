@@ -9,8 +9,3 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-pasting-domain = { workspace = true }
-pasting-protocol = { workspace = true }
-pasting-server-app = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
