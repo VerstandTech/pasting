@@ -249,8 +249,7 @@ fn apply_linux_update(verified_artifact: &Path, current_exe: &Path) -> DomainRes
     use std::os::unix::fs::PermissionsExt;
 
     let target = std::env::var_os("APPIMAGE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| current_exe.to_path_buf());
+        .map_or_else(|| current_exe.to_path_buf(), PathBuf::from);
 
     let mut perms = fs::metadata(verified_artifact)
         .map_err(|err| DomainError::Platform(format!("stat update artifact: {err}")))?

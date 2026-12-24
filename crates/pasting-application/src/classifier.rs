@@ -4,7 +4,7 @@ use pasting_domain::{ClipPayload, ColorRgba};
 pub fn classify_text(raw: &str) -> ClipPayload {
     let trimmed = raw.trim();
 
-    if let Some(rgba) = parse_hex_color(trimmed) {
+    if let Some(rgba) = parse_color(trimmed) {
         return ClipPayload::Color {
             raw: trimmed.to_string(),
             rgba,
@@ -52,6 +52,41 @@ fn is_single_url(trimmed: &str) -> bool {
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     !host.is_empty() && (host.contains('.') || host.starts_with("localhost"))
+}
+
+fn parse_color(trimmed: &str) -> Option<ColorRgba> {
+    parse_hex_color(trimmed).or_else(|| parse_rgb_color(trimmed))
+}
+
+fn parse_rgb_color(trimmed: &str) -> Option<ColorRgba> {
+    let lower = trimmed.to_ascii_lowercase();
+    let inner = lower
+        .strip_prefix("rgb(")
+        .or_else(|| lower.strip_prefix("rgba("))?
+        .strip_suffix(')')?;
+    let parts: Vec<&str> = inner
+        .split([',', ' ', '/'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    let r: u8 = parts[0].parse().ok()?;
+    let g: u8 = parts[1].parse().ok()?;
+    let b: u8 = parts[2].parse().ok()?;
+    let a: u8 = if parts.len() == 4 {
+        let raw_a: f32 = parts[3].parse().ok()?;
+        if !(0.0..=1.0).contains(&raw_a) {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            (raw_a * 255.0).round() as u8
+        }
+    } else {
+        255
+    };
+    Some(ColorRgba::new(r, g, b, a))
 }
 
 fn parse_hex_color(trimmed: &str) -> Option<ColorRgba> {
@@ -148,6 +183,7 @@ mod tests {
             ClipKind::Link
         );
         assert_eq!(classify_text("#6366F1").kind(), ClipKind::Color);
+        assert_eq!(classify_text("rgb(140, 240, 83)").kind(), ClipKind::Color);
         assert_eq!(
             classify_text("pub async fn sync_deltas(&self) -> Result<()> { Ok(()) }").kind(),
             ClipKind::Code

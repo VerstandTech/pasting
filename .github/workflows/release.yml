@@ -193,7 +193,8 @@ jobs:
           python3 packaging/scripts/generate-latest-manifest.py \
             "${{ needs.release-please.outputs.version }}" \
             "${{ github.repository }}" \
-            release-artifacts
+            release-artifacts \
+            "${{ needs.release-please.outputs.tag }}"
 
       - name: Upload installers & latest.json to GitHub Release
         uses: softprops/action-gh-release@v2

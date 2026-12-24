@@ -19,13 +19,17 @@ def sha256_file(path: Path) -> str:
 
 def main() -> None:
     if len(sys.argv) < 4:
-        print("Usage: generate-latest-manifest.py <version> <repo_slug> <artifacts_dir>", file=sys.stderr)
+        print(
+            "Usage: generate-latest-manifest.py <version> <repo_slug> <artifacts_dir> [tag_name]",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     version = sys.argv[1].lstrip("v")
     repo_slug = sys.argv[2]  # e.g. VerstandTech/pasting
     artifacts_dir = Path(sys.argv[3])
-    base_url = f"https://github.com/{repo_slug}/releases/download/v{version}"
+    tag_name = sys.argv[4] if len(sys.argv) >= 5 and sys.argv[4] else f"v{version}"
+    base_url = f"https://github.com/{repo_slug}/releases/download/{tag_name}"
 
     files = sorted(p for p in artifacts_dir.iterdir() if p.is_file() and p.name not in ("latest.json", "SHA256SUMS.txt"))
 

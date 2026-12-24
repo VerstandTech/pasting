@@ -130,7 +130,20 @@ impl CaptureClipUseCase {
             )));
         }
 
-        // Priority 3: Rich text (HTML / RTF) with plain fallback
+        // Priority 3: Semantic plain-text types (Color, Link, Code) take precedence over HTML/RTF
+        // wrappers that browsers, editors, and chat apps routinely attach alongside copied text.
+        if let Some(text) = capture.plain_text.as_ref()
+            && !text.trim().is_empty()
+            && text.len() <= self.policy.max_text_bytes
+        {
+            let classified = classify_text(text);
+            if !matches!(classified, ClipPayload::PlainText { .. }) {
+                let hash = ContentHash::from_bytes(text.trim().as_bytes());
+                return Ok(Some((hash, classified)));
+            }
+        }
+
+        // Priority 4: Rich text (HTML / RTF) for formatted prose with plain fallback
         if let (Some((format, rich_bytes)), Some(plain)) =
             (capture.rich_bytes.as_ref(), capture.plain_text.as_ref())
             && !plain.trim().is_empty()
@@ -148,7 +161,7 @@ impl CaptureClipUseCase {
             )));
         }
 
-        // Priority 4: Plain text (classified into Color / Link / Code / PlainText)
+        // Priority 5: Plain text
         if let Some(text) = capture.plain_text.as_ref() {
             if text.trim().is_empty() || text.len() > self.policy.max_text_bytes {
                 return Ok(None);
@@ -363,5 +376,20 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(files_outcome, CaptureOutcome::Captured(i) if i.kind() == ClipKind::Files));
+
+        // Color copied from an editor/browser that also attaches HTML still classifies as Color
+        let html_color_outcome = uc
+            .execute(RawClipboardCapture {
+                plain_text: Some("#8CF053".into()),
+                rich_bytes: Some(("html".into(), b"<span>#8CF053</span>".to_vec())),
+                image_png: None,
+                files: vec![],
+                source_app: None,
+                pasteboard_markers: vec![],
+            })
+            .unwrap();
+        assert!(
+            matches!(html_color_outcome, CaptureOutcome::Captured(i) if i.kind() == ClipKind::Color)
+        );
     }
 }
