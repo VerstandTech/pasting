@@ -1,14 +1,19 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use pasting_domain::ports::{AppInspector, ClipboardSource};
-use pasting_domain::{DomainError, DomainResult, FileEntry, RawClipboardCapture};
+#[cfg(target_os = "macos")]
+use pasting_domain::FileEntry;
+use pasting_domain::{DomainError, DomainResult, RawClipboardCapture};
 
+#[cfg(target_os = "macos")]
 use crate::color::normalize_clipboard_image;
 
 /// macOS `NSPasteboard` + `CGEvent` auto-paste adapter implementing `ClipboardSource`.
 pub struct MacOsClipboard {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     inspector: Arc<dyn AppInspector>,
     /// Tracks changeCount values written by Pasting itself so the watcher ignores self-writes.
     last_self_change_count: AtomicIsize,

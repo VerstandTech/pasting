@@ -1,6 +1,6 @@
-FROM rust:1.101-slim-bookworm AS builder
+FROM rust:1-slim-bookworm AS builder
 WORKDIR /app
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY apps ./apps
 RUN cargo build --release -p pasting-server

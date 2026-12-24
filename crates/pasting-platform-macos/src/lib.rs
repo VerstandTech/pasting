@@ -15,6 +15,6 @@ pub use app_inspector::MacOsAppInspector;
 pub use clipboard::MacOsClipboard;
 pub use hotkey::GlobalHotkeyBridge;
 pub use tray::{
-    MacOsTray, TrayAnchor, configure_app_as_accessory, configure_front_window_as_popover,
-    set_application_icon,
+    MacOsTray, TrayAction, TrayAnchor, configure_app_as_accessory,
+    configure_front_window_as_popover, set_application_icon,
 };

@@ -23,6 +23,8 @@ pub struct UpdateInfo {
 pub enum UpdateState {
     #[default]
     Idle,
+    Checking,
+    UpToDate(String),
     Available(UpdateInfo),
     Downloading(String),
     Restarting(String),

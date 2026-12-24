@@ -11,6 +11,7 @@ use crate::color::process_app_icon_bytes;
 pub struct MacOsAppInspector {
     blobs: Arc<dyn BlobStore>,
     cache: Mutex<HashMap<String, SourceApp>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     self_bundle_id: Option<String>,
 }
 
@@ -68,6 +69,7 @@ impl MacOsAppInspector {
     }
 
     #[cfg(not(target_os = "macos"))]
+    #[allow(clippy::unused_self)]
     fn inspect_frontmost_raw(&self) -> Option<(String, String, Option<Vec<u8>>)> {
         None
     }

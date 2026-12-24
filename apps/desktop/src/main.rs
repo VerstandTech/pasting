@@ -14,7 +14,7 @@ use gpui_platform::application;
 use pasting_application::CaptureOutcome;
 use pasting_infra_local::{DEFAULT_UPDATE_MANIFEST_URL, UpdateState, check_for_update};
 use pasting_platform_macos::{
-    GlobalHotkeyBridge, MacOsTray, TrayAnchor, configure_app_as_accessory,
+    GlobalHotkeyBridge, MacOsTray, TrayAction, TrayAnchor, configure_app_as_accessory,
     configure_front_window_as_popover, set_application_icon,
 };
 use pasting_protocol::current_platform_key;
@@ -112,7 +112,7 @@ fn main() {
         // Background loop 0: Auto-check for updates on app open and every 6 hours
         spawn_auto_update_loop(&services, &active_view, cx);
 
-        // Background loop 1: Poll global Cmd+Shift+V hotkey and tray icon clicks (35ms)
+        // Background loop 1: Poll global Cmd+Shift+V hotkey and tray clicks/context menu (35ms)
         let services_hk = services.clone();
         let tray_hk = tray.clone();
         let hotkey_hk = hotkey.clone();
@@ -125,10 +125,33 @@ fn main() {
                     .timer(Duration::from_millis(35))
                     .await;
 
-                let triggered = hotkey_hk.poll_triggered() || tray_hk.take_clicked();
-                if triggered {
+                if hotkey_hk.poll_triggered() {
                     cx.update(|cx| {
                         toggle_popover(&services_hk, &tray_hk, &win_hk, &view_hk, cx);
+                    });
+                }
+
+                while let Some(action) = tray_hk.take_action() {
+                    cx.update(|cx| match action {
+                        TrayAction::TogglePopover => {
+                            toggle_popover(&services_hk, &tray_hk, &win_hk, &view_hk, cx);
+                        }
+                        TrayAction::OpenPopover => {
+                            ensure_popover_open(&services_hk, &tray_hk, &win_hk, &view_hk, cx);
+                        }
+                        TrayAction::CheckForUpdates => {
+                            trigger_manual_update_check(
+                                &services_hk,
+                                &tray_hk,
+                                &win_hk,
+                                &view_hk,
+                                cx,
+                            );
+                        }
+                        TrayAction::Quit => {
+                            tracing::info!("quitting Pasting from tray menu");
+                            cx.quit();
+                        }
                     });
                 }
             }
@@ -239,6 +262,78 @@ fn spawn_auto_update_loop(
         }
     })
     .detach();
+}
+
+fn trigger_manual_update_check(
+    services: &Arc<AppServices>,
+    tray: &Rc<MacOsTray>,
+    active_window: &Rc<RefCell<Option<WindowHandle<SplitSpotlightPopover>>>>,
+    active_view: &Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>>,
+    cx: &mut App,
+) {
+    services.set_update_state(UpdateState::Checking);
+    ensure_popover_open(services, tray, active_window, active_view, cx);
+    if let Some(view) = active_view.borrow().as_ref() {
+        view.update(cx, |_, cx| cx.notify());
+    }
+
+    let services_upd = services.clone();
+    let view_upd = active_view.clone();
+    let manifest_url = std::env::var("PASTING_UPDATE_URL")
+        .unwrap_or_else(|_| DEFAULT_UPDATE_MANIFEST_URL.to_string());
+
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                check_for_update(
+                    &manifest_url,
+                    env!("CARGO_PKG_VERSION"),
+                    current_platform_key(),
+                )
+            })
+            .await;
+
+        let next_state = match result {
+            Ok(Some(info)) => {
+                tracing::info!(version = %info.version, "manual update check found release");
+                UpdateState::Available(info)
+            }
+            Ok(None) => {
+                tracing::info!("manual update check: already up to date");
+                UpdateState::UpToDate(env!("CARGO_PKG_VERSION").to_string())
+            }
+            Err(err) => {
+                tracing::warn!("manual update check failed: {err}");
+                UpdateState::Failed(err.to_string())
+            }
+        };
+
+        services_upd.set_update_state(next_state);
+        cx.update(|cx| {
+            if let Some(view) = view_upd.borrow().as_ref() {
+                view.update(cx, |_, cx| cx.notify());
+            }
+        });
+    })
+    .detach();
+}
+
+fn ensure_popover_open(
+    services: &Arc<AppServices>,
+    tray: &Rc<MacOsTray>,
+    active_window: &Rc<RefCell<Option<WindowHandle<SplitSpotlightPopover>>>>,
+    active_view: &Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>>,
+    cx: &mut App,
+) {
+    if let Some(handle) = active_window.borrow().as_ref() {
+        cx.activate(true);
+        let _ = handle.update(cx, |view, window, cx| {
+            view.on_reopen(window, cx);
+        });
+        return;
+    }
+    open_popover(services, tray, active_window, active_view, cx);
 }
 
 fn toggle_popover(

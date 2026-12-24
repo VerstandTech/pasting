@@ -118,8 +118,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist\windows-x86_64 | Out-Null
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
           $ver = "${{ needs.release-please.outputs.version }}"
-          makensis `
+          & $makensis `
             /DVERSION="$ver" `
             /DBIN_PATH="..\..\target\release\pasting-desktop.exe" `
             /DOUT_FILE="..\..\dist\windows-x86_64\Pasting-$ver-windows-x86_64-setup.exe" `
@@ -209,13 +217,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Lowercase repository owner for GHCR
+        id: owner
+        run: echo "value=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: apps/server/Dockerfile
           push: true
           tags: |
-            ghcr.io/${{ github.repository_owner }}/pasting-server:${{ needs.release-please.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/pasting-server:latest
+            ghcr.io/${{ steps.owner.outputs.value }}/pasting-server:${{ needs.release-please.outputs.version }}
+            ghcr.io/${{ steps.owner.outputs.value }}/pasting-server:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max

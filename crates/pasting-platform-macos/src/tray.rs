@@ -1,7 +1,7 @@
 #[cfg(not(target_os = "macos"))]
-use std::sync::Arc;
+use std::collections::VecDeque;
 #[cfg(not(target_os = "macos"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pasting_domain::DomainResult;
 
@@ -13,26 +13,39 @@ pub struct TrayAnchor {
     pub bottom_y: f64,
 }
 
+/// Actions emitted by left-clicking the tray icon or selecting an item from its right-click menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    TogglePopover,
+    OpenPopover,
+    CheckForUpdates,
+    Quit,
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::OnceCell;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
 
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSImage, NSScreen, NSStatusBar, NSStatusItem,
-        NSVariableStatusItemLength, NSWindowCollectionBehavior,
+        NSApplication, NSApplicationActivationPolicy, NSEventMask, NSEventModifierFlags,
+        NSEventType, NSImage, NSMenu, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem,
+        NSVariableStatusItemLength, NSView, NSWindowCollectionBehavior,
     };
-    use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSSize, NSString};
+    use objc2_foundation::{
+        MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSPoint, NSSize, NSString,
+    };
     use pasting_domain::{DomainError, DomainResult};
 
-    use super::TrayAnchor;
+    use super::{TrayAction, TrayAnchor};
 
     pub struct TrayHandlerIvars {
-        clicked: OnceCell<Arc<AtomicBool>>,
+        actions: OnceCell<Arc<Mutex<VecDeque<TrayAction>>>>,
+        menu: OnceCell<Retained<NSMenu>>,
     }
 
     define_class!(
@@ -46,29 +59,132 @@ mod imp {
 
         impl StatusBarHandler {
             #[unsafe(method(onStatusBarClick:))]
-            fn on_status_bar_click(&self, _sender: *mut AnyObject) {
-                if let Some(flag) = self.ivars().clicked.get() {
-                    flag.store(true, Ordering::SeqCst);
+            fn on_status_bar_click(&self, sender: *mut AnyObject) {
+                let mtm = self.mtm();
+                let is_context_click = NSApplication::sharedApplication(mtm)
+                    .currentEvent()
+                    .is_some_and(|event| {
+                        let kind = event.r#type();
+                        kind == NSEventType::RightMouseUp
+                            || kind == NSEventType::RightMouseDown
+                            || (kind == NSEventType::LeftMouseUp
+                                && event.modifierFlags().contains(NSEventModifierFlags::Control))
+                    });
+
+                if is_context_click {
+                    if let Some(menu) = self.ivars().menu.get()
+                        && !sender.is_null()
+                    {
+                        // SAFETY: AppKit invokes onStatusBarClick: with the NSStatusBarButton
+                        // (an NSView subclass) as sender on the main thread.
+                        let view: &NSView = unsafe { &*sender.cast::<NSView>() };
+                        let anchor = NSPoint::new(0.0, view.bounds().size.height + 4.0);
+                        let _ = menu.popUpMenuPositioningItem_atLocation_inView(
+                            None,
+                            anchor,
+                            Some(view),
+                        );
+                    }
+                    return;
                 }
+
+                self.push_action(TrayAction::TogglePopover);
+            }
+
+            #[unsafe(method(onMenuOpen:))]
+            fn on_menu_open(&self, _sender: *mut AnyObject) {
+                self.push_action(TrayAction::OpenPopover);
+            }
+
+            #[unsafe(method(onMenuCheckUpdates:))]
+            fn on_menu_check_updates(&self, _sender: *mut AnyObject) {
+                self.push_action(TrayAction::CheckForUpdates);
+            }
+
+            #[unsafe(method(onMenuQuit:))]
+            fn on_menu_quit(&self, _sender: *mut AnyObject) {
+                self.push_action(TrayAction::Quit);
             }
         }
     );
 
     impl StatusBarHandler {
-        fn new(mtm: MainThreadMarker, clicked: Arc<AtomicBool>) -> Retained<Self> {
+        fn new(
+            mtm: MainThreadMarker,
+            actions: Arc<Mutex<VecDeque<TrayAction>>>,
+        ) -> Retained<Self> {
             let this = Self::alloc(mtm).set_ivars(TrayHandlerIvars {
-                clicked: OnceCell::new(),
+                actions: OnceCell::new(),
+                menu: OnceCell::new(),
             });
             let obj: Retained<Self> = unsafe { msg_send![super(this), init] };
-            let _ = obj.ivars().clicked.set(clicked);
+            let _ = obj.ivars().actions.set(actions);
             obj
         }
+
+        fn set_menu(&self, menu: Retained<NSMenu>) {
+            let _ = self.ivars().menu.set(menu);
+        }
+
+        fn push_action(&self, action: TrayAction) {
+            if let Some(queue) = self.ivars().actions.get()
+                && let Ok(mut guard) = queue.lock()
+            {
+                guard.push_back(action);
+            }
+        }
+    }
+
+    fn build_context_menu(mtm: MainThreadMarker, handler: &StatusBarHandler) -> Retained<NSMenu> {
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+
+        let open_item = make_menu_item(mtm, "Open Pasting", "", handler, sel!(onMenuOpen:));
+        let updates_item = make_menu_item(
+            mtm,
+            "Check for Updates…",
+            "",
+            handler,
+            sel!(onMenuCheckUpdates:),
+        );
+        let quit_item = make_menu_item(mtm, "Quit Pasting", "q", handler, sel!(onMenuQuit:));
+
+        menu.addItem(&open_item);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&updates_item);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&quit_item);
+        menu
+    }
+
+    fn make_menu_item(
+        mtm: MainThreadMarker,
+        title: &str,
+        key_equivalent: &str,
+        handler: &StatusBarHandler,
+        action: objc2::runtime::Sel,
+    ) -> Retained<NSMenuItem> {
+        let ns_title = NSString::from_str(title);
+        let ns_key = NSString::from_str(key_equivalent);
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &ns_title,
+                Some(action),
+                &ns_key,
+            )
+        };
+        unsafe {
+            item.setTarget(Some(handler));
+        }
+        item.setEnabled(true);
+        item
     }
 
     pub struct MacOsTrayInner {
         status_item: Retained<NSStatusItem>,
         _handler: Retained<StatusBarHandler>,
-        clicked: Arc<AtomicBool>,
+        actions: Arc<Mutex<VecDeque<TrayAction>>>,
     }
 
     impl MacOsTrayInner {
@@ -77,8 +193,10 @@ mod imp {
                 DomainError::Platform("MacOsTray must be created on the main thread".into())
             })?;
 
-            let clicked = Arc::new(AtomicBool::new(false));
-            let handler = StatusBarHandler::new(mtm, clicked.clone());
+            let actions = Arc::new(Mutex::new(VecDeque::new()));
+            let handler = StatusBarHandler::new(mtm, actions.clone());
+            let menu = build_context_menu(mtm, &handler);
+            handler.set_menu(menu);
 
             let status_bar = NSStatusBar::systemStatusBar();
             let status_item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
@@ -109,6 +227,8 @@ mod imp {
                     }
                 }
 
+                // Handle both left-click (toggle popover) and right-click (native context menu)
+                let _ = button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
                 unsafe {
                     button.setTarget(Some(&handler));
                     button.setAction(Some(sel!(onStatusBarClick:)));
@@ -118,12 +238,15 @@ mod imp {
             Ok(Self {
                 status_item,
                 _handler: handler,
-                clicked,
+                actions,
             })
         }
 
-        pub fn take_clicked(&self) -> bool {
-            self.clicked.swap(false, Ordering::SeqCst)
+        pub fn take_action(&self) -> Option<TrayAction> {
+            self.actions
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.pop_front())
         }
 
         pub fn anchor_point(&self) -> Option<TrayAnchor> {
@@ -191,12 +314,14 @@ mod imp {
     }
 }
 
-/// Native macOS menu bar tray icon (`NSStatusItem`) with click detection & screen anchor coords.
+/// Native macOS menu bar tray icon (`NSStatusItem`) with left-click popover toggle,
+/// right-click native menu (`Open Pasting`, `Check for Updates…`, `Quit Pasting`),
+/// and exact top-right screen anchor coordinates.
 pub struct MacOsTray {
     #[cfg(target_os = "macos")]
     inner: imp::MacOsTrayInner,
     #[cfg(not(target_os = "macos"))]
-    _clicked: Arc<AtomicBool>,
+    actions: Arc<Mutex<VecDeque<TrayAction>>>,
 }
 
 impl MacOsTray {
@@ -210,18 +335,21 @@ impl MacOsTray {
     #[cfg(not(target_os = "macos"))]
     pub fn new(_tray_icon_png: Option<&[u8]>) -> DomainResult<Self> {
         Ok(Self {
-            _clicked: Arc::new(AtomicBool::new(false)),
+            actions: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
     #[cfg(target_os = "macos")]
-    pub fn take_clicked(&self) -> bool {
-        self.inner.take_clicked()
+    pub fn take_action(&self) -> Option<TrayAction> {
+        self.inner.take_action()
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn take_clicked(&self) -> bool {
-        self._clicked.swap(false, Ordering::SeqCst)
+    pub fn take_action(&self) -> Option<TrayAction> {
+        self.actions
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.pop_front())
     }
 
     #[cfg(target_os = "macos")]
@@ -266,3 +394,28 @@ pub fn set_application_icon(png_bytes: &[u8]) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_application_icon(_png_bytes: &[u8]) {}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[test]
+    fn tray_action_queue_preserves_fifo_order() {
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        {
+            let mut guard = queue.lock().expect("lock queue");
+            guard.push_back(TrayAction::OpenPopover);
+            guard.push_back(TrayAction::CheckForUpdates);
+            guard.push_back(TrayAction::Quit);
+        }
+
+        let mut guard = queue.lock().expect("lock queue");
+        assert_eq!(guard.pop_front(), Some(TrayAction::OpenPopover));
+        assert_eq!(guard.pop_front(), Some(TrayAction::CheckForUpdates));
+        assert_eq!(guard.pop_front(), Some(TrayAction::Quit));
+        assert_eq!(guard.pop_front(), None);
+    }
+}

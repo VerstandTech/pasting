@@ -231,6 +231,12 @@ impl SplitSpotlightPopover {
             return;
         }
 
+        // Cmd+Q to quit Pasting cleanly
+        if mods.platform && key.eq_ignore_ascii_case("q") {
+            cx.quit();
+            return;
+        }
+
         // Cmd+P to pin/unpin selected item
         if mods.platform && key.eq_ignore_ascii_case("p") {
             self.toggle_pin_selected(cx);
@@ -302,6 +308,54 @@ impl SplitSpotlightPopover {
     fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         match self.services.current_update_state() {
             UpdateState::Idle | UpdateState::Dismissed => None,
+            UpdateState::Checking => Some(
+                div()
+                    .px_4()
+                    .py_1p5()
+                    .bg(rgba(BG_SURFACE))
+                    .border_b_1()
+                    .border_color(rgba(BORDER_HAIRLINE))
+                    .text_xs()
+                    .text_color(rgba(TEXT_SECONDARY))
+                    .child("Checking for updates…")
+                    .into_any_element(),
+            ),
+            UpdateState::UpToDate(ver) => Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_1p5()
+                    .bg(rgba(0x1D2D_22F0))
+                    .border_b_1()
+                    .border_color(rgba(0x8CF0_5344))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(0xB7FA_8EFF))
+                            .child(format!("Pasting v{ver} is up to date")),
+                    )
+                    .child(
+                        div()
+                            .id("btn-dismiss-uptodate")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgba(TEXT_MUTED))
+                            .hover(|s| s.bg(rgba(BG_HOVER)).text_color(rgba(TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.services.set_update_state(UpdateState::Dismissed);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element(),
+            ),
             UpdateState::Available(info) => {
                 let version_label = format!("Pasting v{} is ready", info.version);
                 let install_info = info;
@@ -1518,6 +1572,35 @@ mod tests {
                 p.services.current_update_state(),
                 UpdateState::Available(info) if info.version == "0.2.0"
             ));
+        });
+    }
+
+    #[gpui::test]
+    fn desktop_e2e_manual_update_check_states_render(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = Arc::new(FakeDesktopClipboard::default());
+        let services = AppServices::for_testing(dir.path(), clip).unwrap();
+        services.set_update_state(UpdateState::Checking);
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let v = SplitSpotlightPopover::new(services.clone(), cx);
+            window.focus(&v.focus_handle, cx);
+            v
+        });
+
+        view.read_with(cx, |p, _| {
+            assert_eq!(p.services.current_update_state(), UpdateState::Checking);
+        });
+
+        services.set_update_state(UpdateState::UpToDate("0.1.0".into()));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        view.read_with(cx, |p, _| {
+            assert_eq!(
+                p.services.current_update_state(),
+                UpdateState::UpToDate("0.1.0".into())
+            );
         });
     }
 }
