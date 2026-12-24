@@ -1,0 +1,16 @@
+[package]
+name = "pasting-server-infra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pasting-domain = { workspace = true }
+pasting-protocol = { workspace = true }
+pasting-server-app = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

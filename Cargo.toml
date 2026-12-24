@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pasting-domain",
+    "crates/pasting-protocol",
+    "crates/pasting-application",
+    "crates/pasting-infra-local",
+    "crates/pasting-platform-macos",
+    "crates/pasting-server-app",
+    "crates/pasting-server-infra",
+    "apps/desktop",
+    "apps/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+authors = ["Verstand"]
+
+[workspace.dependencies]
+# Internal crates
+pasting-domain = { path = "crates/pasting-domain" }
+pasting-protocol = { path = "crates/pasting-protocol" }
+pasting-application = { path = "crates/pasting-application" }
+pasting-infra-local = { path = "crates/pasting-infra-local" }
+pasting-platform-macos = { path = "crates/pasting-platform-macos" }
+pasting-server-app = { path = "crates/pasting-server-app" }
+pasting-server-infra = { path = "crates/pasting-server-infra" }
+
+# Core / domain
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+uuid = { version = "1.16", features = ["v4", "v7", "serde"] }
+
+# Local persistence & cryptography (E2EE)
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+rand = "0.8"
+rusqlite = { version = "0.34", features = ["bundled"] }
+sha2 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Observability & testing
+tracing = "0.1"
+tempfile = "3.19"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
