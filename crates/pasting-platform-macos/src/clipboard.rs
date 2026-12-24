@@ -138,10 +138,10 @@ impl ClipboardSource for MacOsClipboard {
         Err(DomainError::Platform("macOS only".into()))
     }
 
-    /// Synthesizes `Cmd+V` into the currently active application after allowing focus to return.
+    /// Synthesizes `Cmd+V` into the previously active application after allowing focus to return.
     ///
-    /// If Accessibility permission has not been granted yet, the item is still safely on the
-    /// clipboard and the user can press `Cmd+V` manually.
+    /// Requires macOS Accessibility permission (`AXIsProcessTrusted`). If not granted yet,
+    /// the item is still safely on the clipboard and the UI prompts the user to enable it.
     #[cfg(target_os = "macos")]
     fn trigger_paste(&self) -> DomainResult<()> {
         use objc2_core_graphics::{
@@ -151,11 +151,22 @@ impl ClipboardSource for MacOsClipboard {
         // macOS virtual key code for ANSI 'V'
         const KVK_ANSI_V: u16 = 0x09;
 
-        std::thread::spawn(|| {
-            // Brief yield so the popover hides and focus returns to the target application
-            std::thread::sleep(Duration::from_millis(75));
+        if !crate::accessibility::is_accessibility_trusted() {
+            tracing::warn!(
+                "macOS Accessibility permission not granted; item copied to clipboard but \
+                 synthetic Cmd+V requires Accessibility in System Settings"
+            );
+            return Ok(());
+        }
 
-            let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        std::thread::spawn(|| {
+            // Allow macOS + Chromium/Electron/web apps (Chrome, Firefox, Make/Integromat, Slack)
+            // enough time to finish regaining window & input-field focus after Pasting hides.
+            std::thread::sleep(Duration::from_millis(150));
+
+            let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+                .or_else(|| CGEventSource::new(CGEventSourceStateID::HIDSystemState));
+            let Some(source) = source else {
                 tracing::warn!("CGEventSource::new returned None (Accessibility not granted?)");
                 return;
             };
@@ -167,6 +178,7 @@ impl ClipboardSource for MacOsClipboard {
                 CGEvent::set_flags(Some(&down), CGEventFlags::MaskCommand);
                 CGEvent::set_flags(Some(&up), CGEventFlags::MaskCommand);
                 CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down));
+                std::thread::sleep(Duration::from_millis(15));
                 CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&up));
             }
         });

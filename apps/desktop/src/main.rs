@@ -17,7 +17,7 @@ use pasting_domain::ClipPayload;
 use pasting_infra_local::{DEFAULT_UPDATE_MANIFEST_URL, UpdateState, check_for_update};
 use pasting_platform_macos::{
     GlobalHotkeyBridge, MacOsTray, TrayAction, TrayAnchor, configure_app_as_accessory,
-    configure_front_window_as_popover, set_application_icon,
+    configure_front_window_as_popover, remember_frontmost_app, set_application_icon,
 };
 use pasting_protocol::current_platform_key;
 
@@ -412,6 +412,9 @@ fn open_popover(
     active_view: &Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>>,
     cx: &mut App,
 ) {
+    // Capture whichever app currently holds the user's cursor before Pasting takes focus
+    remember_frontmost_app();
+
     let bounds = compute_top_right_bounds(tray, cx);
     let services_clone = services.clone();
     let win_slot = active_window.clone();

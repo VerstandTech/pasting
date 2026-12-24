@@ -24,7 +24,7 @@ pub enum TrayAction {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::cell::OnceCell;
+    use std::cell::{OnceCell, RefCell};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -32,9 +32,10 @@ mod imp {
     use objc2::runtime::AnyObject;
     use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSEventMask, NSEventModifierFlags,
-        NSEventType, NSImage, NSMenu, NSMenuItem, NSScreen, NSStatusBar, NSStatusItem,
-        NSVariableStatusItemLength, NSView, NSWindowCollectionBehavior,
+        NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSEventMask,
+        NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem, NSRunningApplication,
+        NSScreen, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView,
+        NSWindowCollectionBehavior, NSWorkspace,
     };
     use objc2_foundation::{
         MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSPoint, NSSize, NSString,
@@ -42,6 +43,12 @@ mod imp {
     use pasting_domain::{DomainError, DomainResult};
 
     use super::{TrayAction, TrayAnchor};
+
+    thread_local! {
+        /// Exact `NSRunningApplication` that held keyboard focus right before Pasting opened.
+        static LAST_FRONTMOST_APP: RefCell<Option<Retained<NSRunningApplication>>> =
+            const { RefCell::new(None) };
+    }
 
     pub struct TrayHandlerIvars {
         actions: OnceCell<Arc<Mutex<VecDeque<TrayAction>>>>,
@@ -304,13 +311,36 @@ mod imp {
         }
     }
 
-    /// Hides Pasting cleanly so macOS immediately restores keyboard focus to the previous app
-    /// before synthetic `Cmd+V` runs.
+    /// Captures whichever app is frontmost right before Pasting activates,
+    /// so we can deterministically hand keyboard focus back to that exact app on paste.
+    pub fn remember_frontmost_app() {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let current = NSRunningApplication::currentApplication();
+        if let Some(frontmost) = workspace.frontmostApplication()
+            && !frontmost.isEqual(Some(&current))
+        {
+            LAST_FRONTMOST_APP.with(|slot| {
+                *slot.borrow_mut() = Some(frontmost);
+            });
+        }
+    }
+
+    /// Hides Pasting cleanly and explicitly re-activates the previously focused application
+    /// so macOS immediately restores cursor focus inside input fields before synthetic `Cmd+V`.
     pub fn hide_app_to_restore_previous_focus() {
         if let Some(mtm) = MainThreadMarker::new() {
             let app = NSApplication::sharedApplication(mtm);
             app.hide(None);
         }
+
+        LAST_FRONTMOST_APP.with(|slot| {
+            if let Some(prev_app) = slot.borrow().as_ref() {
+                #[allow(deprecated)]
+                let _ = prev_app.activateWithOptions(
+                    NSApplicationActivationOptions::ActivateIgnoringOtherApps,
+                );
+            }
+        });
     }
 }
 
@@ -394,6 +424,14 @@ pub fn set_application_icon(png_bytes: &[u8]) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_application_icon(_png_bytes: &[u8]) {}
+
+#[cfg(target_os = "macos")]
+pub fn remember_frontmost_app() {
+    imp::remember_frontmost_app();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn remember_frontmost_app() {}
 
 #[cfg(test)]
 mod tests {

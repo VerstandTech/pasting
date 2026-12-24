@@ -12,7 +12,10 @@ use pasting_infra_local::{
     UpdateInfo, UpdateState, apply_verified_update, download_and_verify_artifact,
 };
 #[cfg(not(test))]
-use pasting_platform_macos::MacOsTray;
+use pasting_platform_macos::{
+    MacOsTray, is_accessibility_trusted, open_accessibility_settings,
+    request_accessibility_permission,
+};
 
 use crate::state::{
     AppServices, FilterTab, format_relative_long, format_relative_short, parse_hex_hsla,
@@ -41,6 +44,7 @@ pub struct SplitSpotlightPopover {
     selected_index: usize,
     open_generation: u64,
     status_toast: Option<String>,
+    accessibility_trusted: bool,
 }
 
 impl SplitSpotlightPopover {
@@ -49,6 +53,10 @@ impl SplitSpotlightPopover {
         let items = services
             .query_history("", FilterTab::History)
             .unwrap_or_default();
+        #[cfg(not(test))]
+        let accessibility_trusted = is_accessibility_trusted();
+        #[cfg(test)]
+        let accessibility_trusted = true;
 
         let this = Self {
             services,
@@ -59,6 +67,7 @@ impl SplitSpotlightPopover {
             selected_index: 0,
             open_generation: 1,
             status_toast: None,
+            accessibility_trusted,
         };
         this.schedule_link_enrichment_if_needed(cx);
         this
@@ -68,6 +77,10 @@ impl SplitSpotlightPopover {
     pub fn on_reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_generation = self.open_generation.saturating_add(1);
         self.status_toast = None;
+        #[cfg(not(test))]
+        {
+            self.accessibility_trusted = is_accessibility_trusted();
+        }
         self.reload_items(cx);
         self.schedule_link_enrichment_if_needed(cx);
         window.focus(&self.focus_handle, cx);
@@ -183,7 +196,15 @@ impl SplitSpotlightPopover {
         cx: &mut Context<Self>,
     ) {
         #[cfg(not(test))]
-        MacOsTray::hide_app_to_restore_focus();
+        {
+            self.accessibility_trusted = is_accessibility_trusted();
+            if !self.accessibility_trusted {
+                // Ask macOS to display the native Accessibility permission prompt so future
+                // Enter presses auto-paste directly into the active input field.
+                self.accessibility_trusted = request_accessibility_permission();
+            }
+            MacOsTray::hide_app_to_restore_focus();
+        }
         window.remove_window();
         if let Err(err) = self.services.paste_item(item_id, mode) {
             tracing::error!("paste item failed: {err}");
@@ -264,14 +285,21 @@ impl SplitSpotlightPopover {
                 self.set_tab(self.active_tab.next(), cx);
                 return;
             }
+            "delete" => {
+                self.delete_selected(cx);
+                return;
+            }
             "backspace" => {
-                if mods.platform {
-                    self.search_query.clear();
+                // On MacBook keyboards, the Delete key sends `backspace`.
+                // Delete the selected item when Cmd+Delete is pressed or when search is empty;
+                // otherwise edit the active search query character-by-character.
+                if mods.platform || self.search_query.is_empty() {
+                    self.delete_selected(cx);
                 } else {
                     self.search_query.pop();
+                    self.selected_index = 0;
+                    self.reload_items(cx);
                 }
-                self.selected_index = 0;
-                self.reload_items(cx);
                 return;
             }
             _ => {}
@@ -361,6 +389,68 @@ impl SplitSpotlightPopover {
             }
         })
         .detach();
+    }
+
+    fn render_accessibility_banner(
+        &self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if self.accessibility_trusted {
+            return None;
+        }
+        let m = theme.metrics;
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_4()
+                .py_1p5()
+                .bg(rgba(0x2E24_12F0))
+                .border_b_1()
+                .border_color(rgba(0xF59E_0B44))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(0xFDE6_8AFF))
+                        .truncate()
+                        .child("Enable Accessibility so ↵ pastes directly into apps"),
+                )
+                .child(
+                    div()
+                        .id("btn-enable-accessibility")
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded(px(m.control_radius))
+                        .bg(rgba(0xF59E_0BFF))
+                        .hover(|s| s.bg(rgba(0xFBBF_24FF)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(0x1113_18FF))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            #[cfg(not(test))]
+                            {
+                                this.accessibility_trusted = request_accessibility_permission();
+                                if !this.accessibility_trusted {
+                                    open_accessibility_settings();
+                                }
+                            }
+                            #[cfg(test)]
+                            {
+                                let _ = this;
+                            }
+                            cx.notify();
+                        }))
+                        .child("Enable…"),
+                )
+                .into_any_element(),
+        )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1822,6 +1912,10 @@ impl Render for SplitSpotlightPopover {
             .overflow_hidden()
             .child(self.render_top_bar(theme, cx))
             .when_some(
+                self.render_accessibility_banner(theme, cx),
+                gpui::ParentElement::child,
+            )
+            .when_some(
                 self.render_update_banner(theme, cx),
                 gpui::ParentElement::child,
             )
@@ -2258,5 +2352,50 @@ mod tests {
                 } if t == "Minimal Obsidian Dashboard"
             ));
         });
+    }
+
+    #[gpui::test]
+    fn desktop_e2e_delete_and_backspace_keys_delete_items_properly(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = Arc::new(FakeDesktopClipboard::default());
+        let services = AppServices::for_testing(dir.path(), clip).unwrap();
+
+        seed_clip(&services, "First note", "Notes");
+        std::thread::sleep(Duration::from_millis(5));
+        seed_clip(&services, "Second note", "Slack");
+        std::thread::sleep(Duration::from_millis(5));
+        seed_clip(&services, "Third note", "Zed");
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let v = SplitSpotlightPopover::new(services, cx);
+            window.focus(&v.focus_handle, cx);
+            v
+        });
+
+        view.read_with(cx, |p, _| assert_eq!(p.items.len(), 3));
+
+        // MacBook Delete key (`backspace`) with empty search deletes the selected item
+        cx.simulate_keystrokes("backspace");
+        view.read_with(cx, |p, _| assert_eq!(p.items.len(), 2));
+
+        // Forward delete (`Fn+Delete` / Windows `Del`) deletes the selected item
+        cx.simulate_keystrokes("delete");
+        view.read_with(cx, |p, _| assert_eq!(p.items.len(), 1));
+
+        // While searching, `backspace` edits search text without deleting the item
+        cx.simulate_keystrokes("F i");
+        view.read_with(cx, |p, _| {
+            assert_eq!(p.search_query, "Fi");
+            assert_eq!(p.items.len(), 1);
+        });
+        cx.simulate_keystrokes("backspace");
+        view.read_with(cx, |p, _| {
+            assert_eq!(p.search_query, "F");
+            assert_eq!(p.items.len(), 1);
+        });
+
+        // Cmd+Delete deletes the selected item even while searching
+        cx.simulate_keystrokes("cmd-backspace");
+        view.read_with(cx, |p, _| assert_eq!(p.items.len(), 0));
     }
 }
