@@ -5,8 +5,8 @@ use pasting_domain::ports::{
     OutboxRepository,
 };
 use pasting_domain::{
-    ClipPayload, ClipboardItem, Collection, CollectionId, DeviceId, DomainError, DomainResult,
-    HlcTimestamp, ItemId, OutboxEntityKind, OutboxOperation,
+    BlobId, ClipPayload, ClipboardItem, Collection, CollectionId, DeviceId, DomainError,
+    DomainResult, HlcTimestamp, ItemId, OutboxEntityKind, OutboxOperation,
 };
 
 /// Queries local history with instant FTS5 search and filter pills.
@@ -226,6 +226,64 @@ impl ManageItemsUseCase {
 
     pub fn list_collections(&self) -> DomainResult<Vec<Collection>> {
         self.collections.list_active()
+    }
+
+    /// Attaches fetched `OpenGraph` metadata (`title`, `description`, `favicon`, `og:image`)
+    /// to an existing Link clip without changing its `updated_at` history sort position.
+    pub fn enrich_link_metadata(
+        &self,
+        item_id: ItemId,
+        new_title: Option<String>,
+        new_description: Option<String>,
+        new_favicon: Option<BlobId>,
+        new_og_image: Option<BlobId>,
+    ) -> DomainResult<Option<ClipboardItem>> {
+        let Some(mut item) = self.items.find_by_id(item_id)? else {
+            return Ok(None);
+        };
+        if item.is_deleted() {
+            return Ok(None);
+        }
+
+        let ClipPayload::Link {
+            title,
+            description,
+            favicon_blob_id,
+            og_image_blob_id,
+            ..
+        } = &mut item.payload
+        else {
+            return Ok(None);
+        };
+
+        let mut changed = false;
+        if title.is_none() && new_title.is_some() {
+            *title = new_title;
+            changed = true;
+        }
+        if description.is_none() && new_description.is_some() {
+            *description = new_description;
+            changed = true;
+        }
+        if favicon_blob_id.is_none() && new_favicon.is_some() {
+            *favicon_blob_id = new_favicon;
+            changed = true;
+        }
+        if og_image_blob_id.is_none() && new_og_image.is_some() {
+            *og_image_blob_id = new_og_image;
+            changed = true;
+        }
+
+        if !changed {
+            return Ok(Some(item));
+        }
+
+        let now = self.clock.now();
+        let hlc = self.next_hlc(Some(&item.hlc), now.timestamp_millis());
+        item.hlc = hlc.clone();
+        self.items.save(&item)?;
+        self.enqueue_item(&item, OutboxOperation::Upsert, &hlc, now)?;
+        Ok(Some(item))
     }
 
     fn next_hlc(&self, reference: Option<&HlcTimestamp>, now_ms: i64) -> HlcTimestamp {

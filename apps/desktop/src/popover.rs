@@ -50,7 +50,7 @@ impl SplitSpotlightPopover {
             .query_history("", FilterTab::History)
             .unwrap_or_default();
 
-        Self {
+        let this = Self {
             services,
             focus_handle,
             search_query: String::new(),
@@ -59,7 +59,9 @@ impl SplitSpotlightPopover {
             selected_index: 0,
             open_generation: 1,
             status_toast: None,
-        }
+        };
+        this.schedule_link_enrichment_if_needed(cx);
+        this
     }
 
     /// Replays entrance animation and refreshes items whenever invoked via `⌘⇧V` or tray.
@@ -67,6 +69,7 @@ impl SplitSpotlightPopover {
         self.open_generation = self.open_generation.saturating_add(1);
         self.status_toast = None;
         self.reload_items(cx);
+        self.schedule_link_enrichment_if_needed(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -104,7 +107,58 @@ impl SplitSpotlightPopover {
         let next = (cur + delta).rem_euclid(len);
         self.selected_index = usize::try_from(next).unwrap_or(0);
         self.status_toast = None;
+        self.schedule_link_enrichment_if_needed(cx);
         cx.notify();
+    }
+
+    #[cfg_attr(test, allow(clippy::unused_self))]
+    fn schedule_link_enrichment_if_needed(&self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            let _ = cx;
+        }
+        #[cfg(not(test))]
+        {
+            let Some(item) = self.selected_item() else {
+                return;
+            };
+            let ClipPayload::Link {
+                url,
+                title: None,
+                og_image_blob_id: None,
+                ..
+            } = &item.payload
+            else {
+                return;
+            };
+
+            if !self.services.claim_link_enrichment(item.id) {
+                return;
+            }
+
+            let services = self.services.clone();
+            let item_id = item.id;
+            let url = url.clone();
+
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { services.enrich_link(item_id, &url) })
+                    .await;
+                match res {
+                    Ok(true) => {
+                        let _ = this.update(cx, |popover, cx| {
+                            popover.reload_items(cx);
+                        });
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::debug!(%item_id, "link preview enrichment skipped: {err}");
+                    }
+                }
+            })
+            .detach();
+        }
     }
 
     fn set_tab(&mut self, tab: FilterTab, cx: &mut Context<Self>) {
@@ -856,6 +910,7 @@ impl SplitSpotlightPopover {
                                             cx,
                                         );
                                     } else {
+                                        this.schedule_link_enrichment_if_needed(cx);
                                         cx.notify();
                                     }
                                 },
@@ -1307,7 +1362,8 @@ impl SplitSpotlightPopover {
                 url,
                 title,
                 description,
-                ..
+                favicon_blob_id,
+                og_image_blob_id,
             } => {
                 let domain = url
                     .strip_prefix("https://")
@@ -1318,55 +1374,167 @@ impl SplitSpotlightPopover {
                     .unwrap_or(url)
                     .to_string();
 
-                div()
-                    .flex_1()
-                    .min_h_0()
+                let og_image = og_image_blob_id
+                    .as_ref()
+                    .and_then(|id| self.services.load_png_image(id));
+                let favicon = favicon_blob_id
+                    .as_ref()
+                    .and_then(|id| self.services.load_png_image(id));
+
+                let domain_pill = div()
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap_2p5()
-                    .p_5()
-                    .rounded(px(m.card_radius))
-                    .bg(Theme::color(p.preview_card_bg))
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded(px(m.control_radius))
+                    .bg(if og_image.is_some() {
+                        Theme::color(p.shell_bg)
+                    } else {
+                        Theme::color(p.accent_soft_bg)
+                    })
                     .border_1()
-                    .border_color(Theme::color(p.preview_card_border))
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded(px(m.control_radius))
-                            .bg(Theme::color(p.accent_soft_bg))
-                            .border_1()
-                            .border_color(Theme::color(p.accent_soft_border))
-                            .self_start()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(Theme::color(p.banner_ok_fg))
-                            .child(domain),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Theme::color(p.text_primary))
-                            .child(title.clone().unwrap_or_else(|| url.clone())),
-                    )
-                    .when_some(description.clone(), |el, desc| {
+                    .border_color(if og_image.is_some() {
+                        Theme::color(p.shell_border)
+                    } else {
+                        Theme::color(p.accent_soft_border)
+                    })
+                    .self_start()
+                    .when_some(favicon, |el, fav| {
                         el.child(
-                            div()
-                                .text_xs()
-                                .text_color(Theme::color(p.text_secondary))
-                                .child(desc),
+                            img(ImageSource::Image(fav))
+                                .size(px(13.0))
+                                .rounded(px(3.0))
+                                .object_fit(ObjectFit::Contain),
                         )
                     })
                     .child(
                         div()
-                            .font_family(m.mono_font)
                             .text_xs()
-                            .text_color(Theme::color(p.text_muted))
-                            .child(url.clone()),
-                    )
-                    .into_any_element()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if og_image.is_some() {
+                                Theme::color(p.text_primary)
+                            } else {
+                                Theme::color(p.banner_ok_fg)
+                            })
+                            .child(domain),
+                    );
+
+                if let Some(banner) = og_image {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(m.card_radius))
+                        .bg(Theme::color(p.preview_card_bg))
+                        .border_1()
+                        .border_color(Theme::color(p.preview_card_border))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .flex_1()
+                                .min_h(px(140.0))
+                                .overflow_hidden()
+                                .bg(Theme::color(p.surface_elevated))
+                                .child(
+                                    img(ImageSource::Image(banner))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_2p5()
+                                        .left_2p5()
+                                        .child(domain_pill),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .px_3p5()
+                                .py_2p5()
+                                .border_t_1()
+                                .border_color(Theme::color(p.border_hairline))
+                                .when_some(title.clone(), |el, t| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Theme::color(p.text_primary))
+                                            .truncate()
+                                            .child(t),
+                                    )
+                                })
+                                .when_some(description.clone(), |el, desc| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(Theme::color(p.text_secondary))
+                                            .truncate()
+                                            .child(desc),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .font_family(m.mono_font)
+                                        .text_xs()
+                                        .text_color(Theme::color(p.text_muted))
+                                        .truncate()
+                                        .child(url.clone()),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap_2p5()
+                        .p_5()
+                        .rounded(px(m.card_radius))
+                        .bg(Theme::color(p.preview_card_bg))
+                        .border_1()
+                        .border_color(Theme::color(p.preview_card_border))
+                        .child(domain_pill)
+                        .when_some(title.clone(), |el, t| {
+                            el.child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Theme::color(p.text_primary))
+                                    .child(t),
+                            )
+                        })
+                        .when_some(description.clone(), |el, desc| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Theme::color(p.text_secondary))
+                                    .child(desc),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font_family(m.mono_font)
+                                .text_xs()
+                                .text_color(if title.is_some() {
+                                    Theme::color(p.text_muted)
+                                } else {
+                                    Theme::color(p.text_primary)
+                                })
+                                .child(url.clone()),
+                        )
+                        .into_any_element()
+                }
             }
             ClipPayload::Image {
                 blob_id,
@@ -1745,7 +1913,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use gpui::TestAppContext;
-    use pasting_domain::ports::ClipboardSource;
+    use pasting_domain::ports::{BlobStore, ClipboardSource};
     use pasting_domain::{ClipKind, DomainResult, RawClipboardCapture, SourceApp};
 
     use super::*;
@@ -2039,6 +2207,56 @@ mod tests {
         cx.simulate_keystrokes("down");
         view.read_with(cx, |p, _| {
             assert_eq!(p.selected_item().unwrap().kind(), ClipKind::Code);
+        });
+    }
+
+    #[gpui::test]
+    fn desktop_e2e_enriched_link_with_og_image_renders_cleanly(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = Arc::new(FakeDesktopClipboard::default());
+        let services = AppServices::for_testing(dir.path(), clip).unwrap();
+
+        seed_clip(
+            &services,
+            "https://br.pinterest.com/pin/1086986060089969292/",
+            "Firefox",
+        );
+
+        let item = services
+            .query_history("", FilterTab::Links)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let og_blob = services
+            .blobs
+            .put(include_bytes!("../assets/app-icon-256.png"))
+            .unwrap();
+        services
+            .manage
+            .enrich_link_metadata(
+                item.id,
+                Some("Minimal Obsidian Dashboard".into()),
+                Some("Clean dark UI reference".into()),
+                Some(og_blob.clone()),
+                Some(og_blob),
+            )
+            .unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let v = SplitSpotlightPopover::new(services, cx);
+            window.focus(&v.focus_handle, cx);
+            v
+        });
+
+        view.read_with(cx, |p, _| {
+            assert!(matches!(
+                &p.selected_item().unwrap().payload,
+                ClipPayload::Link {
+                    title: Some(t),
+                    og_image_blob_id: Some(_),
+                    ..
+                } if t == "Minimal Obsidian Dashboard"
+            ));
         });
     }
 }

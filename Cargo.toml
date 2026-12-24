@@ -63,7 +63,7 @@ dirs = "7.0"
 global-hotkey = "0.11"
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["runtime_shaders", "font-kit"] }
-image = { version = "0.25", default-features = false, features = ["png", "tiff", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "jpeg", "webp"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false }
 objc2-core-graphics = { version = "0.3", default-features = false }

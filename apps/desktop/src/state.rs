@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -12,7 +12,7 @@ use pasting_domain::ports::{BlobStore, ClipboardSource, HistoryFilter, SystemClo
 use pasting_domain::{
     BlobId, ClipKind, ClipboardItem, DeviceId, DomainError, DomainResult, ItemId, PrivacyPolicy,
 };
-use pasting_infra_local::{FsBlobStore, SqliteStore, UpdateState};
+use pasting_infra_local::{FsBlobStore, SqliteStore, UpdateState, fetch_link_preview};
 use pasting_platform_macos::{MacOsAppInspector, MacOsClipboard};
 
 /// Top-level dependency injection container wiring domain ports to local SQLite, FS blobs,
@@ -26,6 +26,7 @@ pub struct AppServices {
     pub manage: ManageItemsUseCase,
     pub update_state: Arc<Mutex<UpdateState>>,
     image_cache: Mutex<HashMap<BlobId, Arc<Image>>>,
+    enrichment_attempted: Mutex<HashSet<ItemId>>,
 }
 
 impl AppServices {
@@ -81,6 +82,7 @@ impl AppServices {
             manage,
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             image_cache: Mutex::new(HashMap::new()),
+            enrichment_attempted: Mutex::new(HashSet::new()),
         }))
     }
 
@@ -124,6 +126,7 @@ impl AppServices {
             manage,
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             image_cache: Mutex::new(HashMap::new()),
+            enrichment_attempted: Mutex::new(HashSet::new()),
         }))
     }
 
@@ -185,6 +188,47 @@ impl AppServices {
 
     pub fn delete_item(&self, item_id: ItemId) -> DomainResult<()> {
         self.manage.delete_item(item_id)
+    }
+
+    /// Marks `item_id` as queued for `OpenGraph` enrichment once per app session.
+    pub fn claim_link_enrichment(&self, item_id: ItemId) -> bool {
+        self.enrichment_attempted
+            .lock()
+            .expect("enrichment set poisoned")
+            .insert(item_id)
+    }
+
+    /// Fetches `OpenGraph` metadata + `og:image` + favicon for a copied URL and persists them locally.
+    pub fn enrich_link(&self, item_id: ItemId, url: &str) -> DomainResult<bool> {
+        let preview = fetch_link_preview(url)?;
+        let favicon_blob_id = preview
+            .favicon_png
+            .as_deref()
+            .map(|bytes| self.blobs.put(bytes))
+            .transpose()?;
+        let og_image_blob_id = preview
+            .og_image_png
+            .as_deref()
+            .map(|bytes| self.blobs.put(bytes))
+            .transpose()?;
+
+        let has_data = preview.title.is_some()
+            || preview.description.is_some()
+            || favicon_blob_id.is_some()
+            || og_image_blob_id.is_some();
+
+        if !has_data {
+            return Ok(false);
+        }
+
+        self.manage.enrich_link_metadata(
+            item_id,
+            preview.title,
+            preview.description,
+            favicon_blob_id,
+            og_image_blob_id,
+        )?;
+        Ok(true)
     }
 
     /// Loads and caches a PNG blob as a GPUI `Image` for fast 120fps rendering.

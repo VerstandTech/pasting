@@ -14,6 +14,7 @@ chacha20poly1305 = { workspace = true }
 chrono = { workspace = true }
 hex = { workspace = true }
 hkdf = { workspace = true }
+image = { workspace = true }
 pasting-application = { workspace = true }
 pasting-domain = { workspace = true }
 pasting-protocol = { workspace = true }

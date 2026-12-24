@@ -13,6 +13,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use pasting_application::CaptureOutcome;
+use pasting_domain::ClipPayload;
 use pasting_infra_local::{DEFAULT_UPDATE_MANIFEST_URL, UpdateState, check_for_update};
 use pasting_platform_macos::{
     GlobalHotkeyBridge, MacOsTray, TrayAction, TrayAnchor, configure_app_as_accessory,
@@ -223,6 +224,39 @@ fn spawn_clipboard_watcher_loop(
                                 });
                             }
                         });
+
+                        // Enrich newly copied URLs in the background with og:image, title, & favicon
+                        if let ClipPayload::Link {
+                            url,
+                            title: None,
+                            og_image_blob_id: None,
+                            ..
+                        } = &item.payload
+                            && services_clip.claim_link_enrichment(item.id)
+                        {
+                            let services_link = services_clip.clone();
+                            let view_link = view_clip.clone();
+                            let item_id = item.id;
+                            let url = url.clone();
+                            cx.spawn(async move |cx| {
+                                let ok = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        services_link.enrich_link(item_id, &url)
+                                    })
+                                    .await;
+                                if matches!(ok, Ok(true)) {
+                                    cx.update(|cx| {
+                                        if let Some(view) = view_link.borrow().as_ref() {
+                                            view.update(cx, |popover, cx| {
+                                                popover.reload_items(cx);
+                                            });
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
                     }
                     Ok(CaptureOutcome::Ignored) => {}
                     Err(err) => {

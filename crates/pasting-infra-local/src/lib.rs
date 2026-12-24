@@ -8,12 +8,14 @@
 pub mod blob_store;
 pub mod crypto;
 pub mod http_sync;
+pub mod link_preview;
 pub mod sqlite;
 pub mod updater;
 
 pub use blob_store::FsBlobStore;
 pub use crypto::{DerivedKeyBundle, XChaCha20Crypto};
 pub use http_sync::HttpSyncClient;
+pub use link_preview::{FetchedLinkPreview, fetch_link_preview};
 pub use sqlite::SqliteStore;
 pub use updater::{
     DEFAULT_UPDATE_MANIFEST_URL, UpdateInfo, UpdateState, apply_verified_update, check_for_update,
