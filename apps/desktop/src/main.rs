@@ -1,5 +1,6 @@
 mod popover;
 mod state;
+mod theme;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,6 +22,7 @@ use pasting_protocol::current_platform_key;
 
 use crate::popover::{POPOVER_HEIGHT, POPOVER_WIDTH, SplitSpotlightPopover};
 use crate::state::AppServices;
+use crate::theme::PlatformStyle;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon.png");
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon@2x.png");
@@ -33,29 +35,44 @@ fn compute_top_right_bounds(tray: &MacOsTray, cx: &App) -> Bounds<gpui::Pixels> 
         },
         |d| d.bounds(),
     );
-    compute_bounds_from_anchor(display_bounds, tray.anchor_point())
+    compute_bounds_from_anchor(display_bounds, tray.anchor_point(), PlatformStyle::current())
 }
 
 fn compute_bounds_from_anchor(
     display_bounds: Bounds<gpui::Pixels>,
     anchor: Option<TrayAnchor>,
+    style: PlatformStyle,
 ) -> Bounds<gpui::Pixels> {
     let screen_w = f32::from(display_bounds.size.width);
+    let screen_h = f32::from(display_bounds.size.height);
     let screen_x = f32::from(display_bounds.origin.x);
+    let screen_y = f32::from(display_bounds.origin.y);
     let margin = 12.0_f32;
 
-    let (origin_x, origin_y) = if let Some(anchor) = anchor {
-        // Right-align popover cleanly beneath the menu bar tray icon
-        #[allow(clippy::cast_possible_truncation)]
-        let ideal_x = (anchor.center_x as f32) - POPOVER_WIDTH + 36.0;
-        let min_x = screen_x + margin;
-        let max_x = (screen_x + screen_w - POPOVER_WIDTH - margin).max(min_x);
-        #[allow(clippy::cast_possible_truncation)]
-        let top_y = (anchor.bottom_y as f32) + 6.0;
-        (ideal_x.clamp(min_x, max_x), top_y)
-    } else {
-        let right_x = (screen_x + screen_w - POPOVER_WIDTH - margin).max(screen_x + margin);
-        (right_x, 34.0)
+    let (origin_x, origin_y) = match style {
+        PlatformStyle::MacOs => {
+            if let Some(anchor) = anchor {
+                // Right-align popover cleanly beneath the macOS menu bar tray icon
+                #[allow(clippy::cast_possible_truncation)]
+                let ideal_x = (anchor.center_x as f32) - POPOVER_WIDTH + 36.0;
+                let min_x = screen_x + margin;
+                let max_x = (screen_x + screen_w - POPOVER_WIDTH - margin).max(min_x);
+                #[allow(clippy::cast_possible_truncation)]
+                let top_y = (anchor.bottom_y as f32) + 6.0;
+                (ideal_x.clamp(min_x, max_x), top_y)
+            } else {
+                let right_x = (screen_x + screen_w - POPOVER_WIDTH - margin).max(screen_x + margin);
+                (right_x, screen_y + 34.0)
+            }
+        }
+        PlatformStyle::Windows => {
+            // Native Windows 11 Flyout placement: bottom-right directly above taskbar tray
+            let right_x = (screen_x + screen_w - POPOVER_WIDTH - margin).max(screen_x + margin);
+            let taskbar_clearance = 60.0_f32;
+            let bottom_y = (screen_y + screen_h - POPOVER_HEIGHT - taskbar_clearance)
+                .max(screen_y + margin);
+            (right_x, bottom_y)
+        }
     };
 
     Bounds {
@@ -428,26 +445,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn top_right_bounds_clamps_within_display_margins() {
-        let macbook_air = Bounds {
+    fn platform_bounds_anchor_top_right_on_macos_and_bottom_right_on_windows() {
+        let display = Bounds {
             origin: point(px(0.0), px(0.0)),
             size: size(px(1280.0), px(800.0)),
         };
 
-        // Far-right tray icon must clamp cleanly inside the right margin
+        // macOS: Far-right tray icon clamps cleanly inside the right margin below menu bar
         let clamped = compute_bounds_from_anchor(
-            macbook_air,
+            display,
             Some(TrayAnchor {
                 center_x: 1260.0,
                 bottom_y: 28.0,
             }),
+            PlatformStyle::MacOs,
         );
         assert!((f32::from(clamped.origin.x) - (1280.0 - POPOVER_WIDTH - 12.0)).abs() < 0.01);
         assert!((f32::from(clamped.origin.y) - 34.0).abs() < 0.01);
 
-        // Fallback without tray anchor hugs top-right
-        let fallback = compute_bounds_from_anchor(macbook_air, None);
+        // macOS fallback without tray anchor hugs top-right
+        let fallback = compute_bounds_from_anchor(display, None, PlatformStyle::MacOs);
         assert!((f32::from(fallback.origin.x) - (1280.0 - POPOVER_WIDTH - 12.0)).abs() < 0.01);
         assert!((f32::from(fallback.origin.y) - 34.0).abs() < 0.01);
+
+        // Windows 11: Native Flyout hugs bottom-right directly above the taskbar
+        let win_flyout = compute_bounds_from_anchor(display, None, PlatformStyle::Windows);
+        assert!((f32::from(win_flyout.origin.x) - (1280.0 - POPOVER_WIDTH - 12.0)).abs() < 0.01);
+        assert!((f32::from(win_flyout.origin.y) - (800.0 - POPOVER_HEIGHT - 60.0)).abs() < 0.01);
     }
 }

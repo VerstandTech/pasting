@@ -172,6 +172,13 @@ impl AppServices {
         self.paste.execute(item_id, mode)
     }
 
+    pub fn copy_plain_text(&self, text: &str) -> DomainResult<()> {
+        if let Some(clipboard) = self.clipboard.as_ref() {
+            clipboard.write_plain_text(text)?;
+        }
+        Ok(())
+    }
+
     pub fn toggle_pin(&self, item_id: ItemId, currently_pinned: bool) -> DomainResult<ClipboardItem> {
         self.manage.set_pinned(item_id, !currently_pinned)
     }
