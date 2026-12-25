@@ -334,7 +334,7 @@ mod imp {
         }
 
         LAST_FRONTMOST_APP.with(|slot| {
-            if let Some(prev_app) = slot.borrow().as_ref() {
+            if let Some(prev_app) = slot.borrow_mut().take() {
                 #[allow(deprecated)]
                 let _ = prev_app.activateWithOptions(
                     NSApplicationActivationOptions::ActivateIgnoringOtherApps,

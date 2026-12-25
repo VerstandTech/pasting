@@ -2,7 +2,7 @@ mod popover;
 mod state;
 mod theme;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -377,12 +377,19 @@ fn ensure_popover_open(
     active_view: &Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>>,
     cx: &mut App,
 ) {
-    if let Some(handle) = active_window.borrow().as_ref() {
-        cx.activate(true);
-        let _ = handle.update(cx, |view, window, cx| {
-            view.on_reopen(window, cx);
-        });
-        return;
+    let existing = *active_window.borrow();
+    if let Some(handle) = existing {
+        let still_alive = handle
+            .update(cx, |view, window, cx| {
+                view.on_reopen(window, cx);
+            })
+            .is_ok();
+        if still_alive {
+            cx.activate(true);
+            return;
+        }
+        *active_window.borrow_mut() = None;
+        *active_view.borrow_mut() = None;
     }
     open_popover(services, tray, active_window, active_view, cx);
 }
@@ -396,11 +403,16 @@ fn toggle_popover(
 ) {
     if let Some(handle) = active_window.borrow_mut().take() {
         *active_view.borrow_mut() = None;
-        let _ = handle.update(cx, |_, window, _| {
-            window.remove_window();
-        });
-        MacOsTray::hide_app_to_restore_focus();
-        return;
+        let was_open = handle
+            .update(cx, |_, window, _| {
+                window.remove_window();
+            })
+            .is_ok();
+        if was_open {
+            MacOsTray::hide_app_to_restore_focus();
+            return;
+        }
+        // Stale handle from an already-closed popover (e.g. after Enter/Esc): open immediately.
     }
     open_popover(services, tray, active_window, active_view, cx);
 }
@@ -412,8 +424,9 @@ fn open_popover(
     active_view: &Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>>,
     cx: &mut App,
 ) {
-    // Capture whichever app currently holds the user's cursor before Pasting takes focus
+    // Capture whichever app currently holds the user's cursor before Pasting unhides/activates
     remember_frontmost_app();
+    cx.activate(true);
 
     let bounds = compute_top_right_bounds(tray, cx);
     let services_clone = services.clone();
@@ -436,11 +449,24 @@ fn open_popover(
     let task = cx.open_window(options, move |window, cx| {
         let win_slot_blur = win_slot.clone();
         let view_slot_blur = view_slot.clone();
+        let win_slot_release = win_slot.clone();
+        let view_slot_release = view_slot.clone();
+        let was_activated = Rc::new(Cell::new(window.is_window_active()));
 
         let view = cx.new(|cx| {
+            // Clear tracked window/view slots whenever the popover closes via Enter, Esc, or blur
+            cx.on_release(move |_, _| {
+                *win_slot_release.borrow_mut() = None;
+                *view_slot_release.borrow_mut() = None;
+            })
+            .detach();
+
             // Auto-dismiss popover cleanly when user clicks outside into another app
+            let was_activated_obs = was_activated.clone();
             cx.observe_window_activation(window, move |_this, window, _cx| {
-                if !window.is_window_active() {
+                if window.is_window_active() {
+                    was_activated_obs.set(true);
+                } else if was_activated_obs.get() {
                     *win_slot_blur.borrow_mut() = None;
                     *view_slot_blur.borrow_mut() = None;
                     window.remove_window();
