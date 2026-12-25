@@ -36,12 +36,15 @@ chmod +x "${APP_DIR}/Contents/MacOS/pasting-desktop"
 cp "${ROOT_DIR}/apps/desktop/assets/Pasting.icns" "${APP_DIR}/Contents/Resources/Pasting.icns"
 sed "s/__VERSION__/${VERSION}/g" "${ROOT_DIR}/packaging/macos/Info.plist.template" > "${APP_DIR}/Contents/Info.plist"
 
-# Optional Developer ID codesign when secrets are configured in CI
+# Developer ID codesign when secrets are configured in CI; otherwise bind Info.plist
+# with a proper ad-hoc bundle signature using com.verstand.pasting so macOS TCC recognizes the bundle.
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   echo "Signing Pasting.app with identity ${APPLE_SIGNING_IDENTITY}..."
   codesign --force --deep --options runtime --timestamp \
     --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}"
   codesign --verify --deep --strict "${APP_DIR}"
+else
+  codesign --force --deep --sign - --identifier "com.verstand.pasting" "${APP_DIR}"
 fi
 
 # 1. Auto-updater .tar.gz archive (contains Pasting.app at archive root)

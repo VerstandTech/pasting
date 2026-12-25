@@ -198,11 +198,6 @@ impl SplitSpotlightPopover {
         #[cfg(not(test))]
         {
             self.accessibility_trusted = is_accessibility_trusted();
-            if !self.accessibility_trusted {
-                // Ask macOS to display the native Accessibility permission prompt so future
-                // Enter presses auto-paste directly into the active input field.
-                self.accessibility_trusted = request_accessibility_permission();
-            }
             MacOsTray::hide_app_to_restore_focus();
         }
         window.remove_window();
@@ -396,7 +391,7 @@ impl SplitSpotlightPopover {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if self.accessibility_trusted {
+        if self.accessibility_trusted || self.services.is_accessibility_banner_dismissed() {
             return None;
         }
         let m = theme.metrics;
@@ -422,32 +417,56 @@ impl SplitSpotlightPopover {
                 )
                 .child(
                     div()
-                        .id("btn-enable-accessibility")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
                         .flex_shrink_0()
-                        .px_2p5()
-                        .py_0p5()
-                        .rounded(px(m.control_radius))
-                        .bg(rgba(0xF59E_0BFF))
-                        .hover(|s| s.bg(rgba(0xFBBF_24FF)))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgba(0x1113_18FF))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            #[cfg(not(test))]
-                            {
-                                this.accessibility_trusted = request_accessibility_permission();
-                                if !this.accessibility_trusted {
-                                    open_accessibility_settings();
-                                }
-                            }
-                            #[cfg(test)]
-                            {
-                                let _ = this;
-                            }
-                            cx.notify();
-                        }))
-                        .child("Enable…"),
+                        .child(
+                            div()
+                                .id("btn-enable-accessibility")
+                                .px_2p5()
+                                .py_0p5()
+                                .rounded(px(m.control_radius))
+                                .bg(rgba(0xF59E_0BFF))
+                                .hover(|s| s.bg(rgba(0xFBBF_24FF)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgba(0x1113_18FF))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    #[cfg(not(test))]
+                                    {
+                                        this.accessibility_trusted =
+                                            request_accessibility_permission();
+                                        if !this.accessibility_trusted {
+                                            open_accessibility_settings();
+                                        }
+                                    }
+                                    #[cfg(test)]
+                                    {
+                                        let _ = this;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Enable…"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-dismiss-accessibility")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(m.control_radius))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgba(0xFDE6_8AAA))
+                                .hover(|s| s.text_color(rgba(0xFDE6_8AFF)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.services.dismiss_accessibility_banner();
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
                 )
                 .into_any_element(),
         )

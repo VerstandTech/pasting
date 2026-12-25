@@ -124,8 +124,8 @@ fn main() {
         let active_view: Rc<RefCell<Option<Entity<SplitSpotlightPopover>>>> =
             Rc::new(RefCell::new(None));
 
-        // Open immediately on first launch so user sees the top-right Split Spotlight Popover
-        open_popover(&services, &tray, &active_window, &active_view, cx);
+        // Start quietly as a menu bar tray icon only (no popup window on launch);
+        // Pasting captures clips immediately and opens on Cmd+Shift+V or tray click.
 
         // Background loop 0: Auto-check for updates on app open and every 6 hours
         spawn_auto_update_loop(&services, &active_view, cx);

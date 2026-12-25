@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -25,6 +26,7 @@ pub struct AppServices {
     pub paste: PasteItemUseCase,
     pub manage: ManageItemsUseCase,
     pub update_state: Arc<Mutex<UpdateState>>,
+    accessibility_banner_dismissed: AtomicBool,
     image_cache: Mutex<HashMap<BlobId, Arc<Image>>>,
     enrichment_attempted: Mutex<HashSet<ItemId>>,
 }
@@ -81,6 +83,7 @@ impl AppServices {
             paste,
             manage,
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
+            accessibility_banner_dismissed: AtomicBool::new(false),
             image_cache: Mutex::new(HashMap::new()),
             enrichment_attempted: Mutex::new(HashSet::new()),
         }))
@@ -125,6 +128,7 @@ impl AppServices {
             paste,
             manage,
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
+            accessibility_banner_dismissed: AtomicBool::new(false),
             image_cache: Mutex::new(HashMap::new()),
             enrichment_attempted: Mutex::new(HashSet::new()),
         }))
@@ -142,6 +146,15 @@ impl AppServices {
             .update_state
             .lock()
             .expect("update_state mutex poisoned") = state;
+    }
+
+    pub fn is_accessibility_banner_dismissed(&self) -> bool {
+        self.accessibility_banner_dismissed.load(Ordering::SeqCst)
+    }
+
+    pub fn dismiss_accessibility_banner(&self) {
+        self.accessibility_banner_dismissed
+            .store(true, Ordering::SeqCst);
     }
 
     pub fn capture_current_clipboard(&self) -> DomainResult<CaptureOutcome> {
