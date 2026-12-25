@@ -43,6 +43,20 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   codesign --force --deep --options runtime --timestamp \
     --sign "${APPLE_SIGNING_IDENTITY}" "${APP_DIR}"
   codesign --verify --deep --strict "${APP_DIR}"
+
+  # Notarize & staple Pasting.app before archiving so BOTH .tar.gz auto-updates and .dmg carry the ticket
+  if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]]; then
+    APP_ZIP="${DIST_DIR}/Pasting-notarize.zip"
+    ditto -c -k --keepParent "${APP_DIR}" "${APP_ZIP}"
+    echo "Submitting Pasting.app for Apple notarization..."
+    xcrun notarytool submit "${APP_ZIP}" \
+      --apple-id "${APPLE_ID}" \
+      --team-id "${APPLE_TEAM_ID}" \
+      --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+      --wait
+    xcrun stapler staple "${APP_DIR}"
+    rm -f "${APP_ZIP}"
+  fi
 else
   codesign --force --deep --sign - --identifier "com.verstand.pasting" "${APP_DIR}"
 fi

@@ -195,16 +195,22 @@ impl SplitSpotlightPopover {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(not(test))]
-        {
-            self.accessibility_trusted = is_accessibility_trusted();
-            MacOsTray::hide_app_to_restore_focus();
-        }
-        window.remove_window();
+        // 1. Write the selected item (text, rich text, or PNG+TIFF image) to the clipboard first
+        //    and schedule the synthetic Cmd+V keystroke.
         if let Err(err) = self.services.paste_item(item_id, mode) {
             tracing::error!("paste item failed: {err}");
             self.status_toast = Some(format!("Paste failed: {err}"));
             cx.notify();
+            return;
+        }
+
+        // 2. Dismiss Pasting's window before handing focus back to the target app so AppKit
+        //    window teardown never interrupts cursor focus restoration.
+        window.remove_window();
+        #[cfg(not(test))]
+        {
+            self.accessibility_trusted = is_accessibility_trusted();
+            MacOsTray::hide_app_to_restore_focus();
         }
     }
 

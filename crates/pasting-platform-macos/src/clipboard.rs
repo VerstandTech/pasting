@@ -55,10 +55,12 @@ impl ClipboardSource for MacOsClipboard {
     #[cfg(target_os = "macos")]
     fn write_plain_text(&self, text: &str) -> DomainResult<()> {
         use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-        use objc2_foundation::NSString;
+        use objc2_foundation::{NSArray, NSString};
 
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
+        let types = NSArray::from_slice(&[unsafe { NSPasteboardTypeString }]);
+        let _ = unsafe { pasteboard.declareTypes_owner(&types, None) };
         let ns_text = NSString::from_str(text);
         let ok = unsafe { pasteboard.setString_forType(&ns_text, NSPasteboardTypeString) };
         if !ok {
@@ -85,16 +87,19 @@ impl ClipboardSource for MacOsClipboard {
         use objc2_app_kit::{
             NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeString,
         };
-        use objc2_foundation::{NSData, NSString};
+        use objc2_foundation::{NSArray, NSData, NSString};
 
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
 
-        let rich_data = NSData::with_bytes(rich);
         let rich_type = match format {
             "html" => unsafe { NSPasteboardTypeHTML },
             _ => unsafe { NSPasteboardTypeRTF },
         };
+        let types = NSArray::from_slice(&[rich_type, unsafe { NSPasteboardTypeString }]);
+        let _ = unsafe { pasteboard.declareTypes_owner(&types, None) };
+
+        let rich_data = NSData::with_bytes(rich);
         let _ = pasteboard.setData_forType(Some(&rich_data), rich_type);
 
         let ns_plain = NSString::from_str(plain_fallback);
@@ -116,19 +121,40 @@ impl ClipboardSource for MacOsClipboard {
 
     #[cfg(target_os = "macos")]
     fn write_image_png(&self, png_bytes: &[u8]) -> DomainResult<()> {
-        use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
-        use objc2_foundation::NSData;
+        use objc2::AnyThread;
+        use objc2_app_kit::{NSImage, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
+        use objc2_foundation::{NSArray, NSData};
 
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
 
-        let data = NSData::with_bytes(png_bytes);
-        let ok = unsafe { pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG) };
-        if !ok {
-            return Err(DomainError::Platform(
-                "NSPasteboard PNG write failed".into(),
-            ));
+        let png_data = NSData::with_bytes(png_bytes);
+        let tiff_data = NSImage::initWithData(NSImage::alloc(), &png_data)
+            .and_then(|img| img.TIFFRepresentation());
+
+        if let Some(tiff) = tiff_data {
+            let types = NSArray::from_slice(&[unsafe { NSPasteboardTypePNG }, unsafe {
+                NSPasteboardTypeTIFF
+            }]);
+            let _ = unsafe { pasteboard.declareTypes_owner(&types, None) };
+            let png_ok = unsafe { pasteboard.setData_forType(Some(&png_data), NSPasteboardTypePNG) };
+            let tiff_ok = unsafe { pasteboard.setData_forType(Some(&tiff), NSPasteboardTypeTIFF) };
+            if !png_ok && !tiff_ok {
+                return Err(DomainError::Platform(
+                    "NSPasteboard PNG/TIFF write failed".into(),
+                ));
+            }
+        } else {
+            let types = NSArray::from_slice(&[unsafe { NSPasteboardTypePNG }]);
+            let _ = unsafe { pasteboard.declareTypes_owner(&types, None) };
+            let ok = unsafe { pasteboard.setData_forType(Some(&png_data), NSPasteboardTypePNG) };
+            if !ok {
+                return Err(DomainError::Platform(
+                    "NSPasteboard PNG write failed".into(),
+                ));
+            }
         }
+
         self.record_self_change_count();
         Ok(())
     }
@@ -140,8 +166,10 @@ impl ClipboardSource for MacOsClipboard {
 
     /// Synthesizes `Cmd+V` into the previously active application after allowing focus to return.
     ///
-    /// Requires macOS Accessibility permission (`AXIsProcessTrusted`). If not granted yet,
-    /// the item is still safely on the clipboard and the UI prompts the user to enable it.
+    /// Requires macOS Accessibility permission (`AXIsProcessTrusted`). Uses an isolated
+    /// `PrivateState` event source (preventing held `Enter`/`Shift` bleed) and posts to
+    /// `AnnotatedSessionEventTap` so modern macOS delivers `Cmd+V` reliably into browsers,
+    /// Electron apps (Make/Integromat, Slack, Antigravity), and native apps alike.
     #[cfg(target_os = "macos")]
     fn trigger_paste(&self) -> DomainResult<()> {
         use objc2_core_graphics::{
@@ -162,10 +190,10 @@ impl ClipboardSource for MacOsClipboard {
         std::thread::spawn(|| {
             // Allow macOS + Chromium/Electron/web apps (Chrome, Firefox, Make/Integromat, Slack)
             // enough time to finish regaining window & input-field focus after Pasting hides.
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(180));
 
-            let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
-                .or_else(|| CGEventSource::new(CGEventSourceStateID::HIDSystemState));
+            let source = CGEventSource::new(CGEventSourceStateID::Private)
+                .or_else(|| CGEventSource::new(CGEventSourceStateID::CombinedSessionState));
             let Some(source) = source else {
                 tracing::warn!("CGEventSource::new returned None (Accessibility not granted?)");
                 return;
@@ -177,9 +205,9 @@ impl ClipboardSource for MacOsClipboard {
             if let (Some(down), Some(up)) = (key_down, key_up) {
                 CGEvent::set_flags(Some(&down), CGEventFlags::MaskCommand);
                 CGEvent::set_flags(Some(&up), CGEventFlags::MaskCommand);
-                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down));
-                std::thread::sleep(Duration::from_millis(15));
-                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&up));
+                CGEvent::post(CGEventTapLocation::AnnotatedSessionEventTap, Some(&down));
+                std::thread::sleep(Duration::from_millis(20));
+                CGEvent::post(CGEventTapLocation::AnnotatedSessionEventTap, Some(&up));
             }
         });
 
