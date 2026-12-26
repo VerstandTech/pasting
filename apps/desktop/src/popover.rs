@@ -17,6 +17,9 @@ use pasting_platform_macos::{
     request_accessibility_permission,
 };
 
+#[cfg(not(test))]
+use crate::quick_look::open_media_quick_look;
+use crate::quick_look::{MediaPreview, detect_media_preview};
 use crate::state::{
     AppServices, FilterTab, format_relative_long, format_relative_short, parse_hex_hsla,
 };
@@ -249,6 +252,22 @@ impl SplitSpotlightPopover {
         self.reload_items(cx);
     }
 
+    fn open_quick_look_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(media) = self.selected_item().and_then(detect_media_preview) else {
+            return;
+        };
+        #[cfg(not(test))]
+        {
+            let popover_handle = window.window_handle();
+            open_media_quick_look(self.services.clone(), media, popover_handle, cx);
+        }
+        #[cfg(test)]
+        {
+            let _ = (media, window, cx);
+            self.services.set_quick_look_open(true);
+        }
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
@@ -285,6 +304,17 @@ impl SplitSpotlightPopover {
             "tab" => {
                 self.set_tab(self.active_tab.next(), cx);
                 return;
+            }
+            "space" => {
+                if ((self.search_query.is_empty() && !mods.platform && !mods.control) || mods.alt)
+                    && self
+                        .selected_item()
+                        .and_then(detect_media_preview)
+                        .is_some()
+                {
+                    self.open_quick_look_selected(window, cx);
+                    return;
+                }
             }
             "delete" => {
                 self.delete_selected(cx);
@@ -1566,7 +1596,8 @@ impl SplitSpotlightPopover {
                                         .top_2p5()
                                         .left_2p5()
                                         .child(domain_pill),
-                                ),
+                                )
+                                .child(render_quick_look_badge(theme, cx)),
                         )
                         .child(
                             div()
@@ -1702,48 +1733,154 @@ impl SplitSpotlightPopover {
                             .text_color(Theme::color(p.chip_fg))
                             .child(dims_badge),
                     )
+                    .child(render_quick_look_badge(theme, cx))
                     .into_any_element()
             }
-            ClipPayload::Files { entries } => div()
-                .id("preview-scroll-files")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .p_3()
-                .rounded(px(m.card_radius))
-                .bg(Theme::color(p.preview_card_bg))
-                .border_1()
-                .border_color(Theme::color(p.preview_card_border))
-                .children(entries.iter().map(|entry| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(m.control_radius))
-                        .bg(Theme::color(p.surface_elevated))
-                        .border_1()
-                        .border_color(Theme::color(p.border_hairline))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(Theme::color(p.text_primary))
-                                .child(entry.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(m.mono_font)
-                                .text_xs()
-                                .text_color(Theme::color(p.text_muted))
-                                .truncate()
-                                .child(entry.path.clone()),
-                        )
-                }))
-                .into_any_element(),
+            ClipPayload::Files { entries } => {
+                if let Some(media) = self.selected_item().and_then(detect_media_preview) {
+                    match media {
+                        MediaPreview::VideoFile {
+                            title, subtitle, ..
+                        } => {
+                            return div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap_3()
+                                .p_5()
+                                .rounded(px(m.card_radius))
+                                .bg(Theme::color(p.preview_card_bg))
+                                .border_1()
+                                .border_color(Theme::color(p.preview_card_border))
+                                .child(
+                                    div()
+                                        .id("btn-video-quick-look")
+                                        .size(px(56.0))
+                                        .rounded_full()
+                                        .bg(Theme::color(p.cta_bg))
+                                        .hover(move |s| s.bg(Theme::color(p.cta_hover)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(Theme::color(p.cta_fg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_quick_look_selected(window, cx);
+                                        }))
+                                        .child("▶"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Theme::color(p.text_primary))
+                                        .truncate()
+                                        .max_w_full()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(m.mono_font)
+                                        .text_xs()
+                                        .text_color(Theme::color(p.text_muted))
+                                        .child(format!("{subtitle}  ·  Press Space to play")),
+                                )
+                                .child(render_quick_look_badge(theme, cx))
+                                .into_any_element();
+                        }
+                        MediaPreview::ImageFile { path, subtitle, .. } => {
+                            if let Some(image) = self.services.load_image_file(&path) {
+                                return div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .p_3()
+                                    .rounded(px(m.card_radius))
+                                    .bg(Theme::color(p.preview_card_bg))
+                                    .border_1()
+                                    .border_color(Theme::color(p.preview_card_border))
+                                    .overflow_hidden()
+                                    .child(
+                                        img(ImageSource::Image(image))
+                                            .max_w_full()
+                                            .max_h(px(268.0))
+                                            .object_fit(ObjectFit::Contain)
+                                            .rounded(px(8.0)),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom_2p5()
+                                            .right_2p5()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.0))
+                                            .bg(Theme::color(p.chip_bg))
+                                            .border_1()
+                                            .border_color(Theme::color(p.chip_border))
+                                            .font_family(m.mono_font)
+                                            .text_xs()
+                                            .text_color(Theme::color(p.chip_fg))
+                                            .child(subtitle),
+                                    )
+                                    .child(render_quick_look_badge(theme, cx))
+                                    .into_any_element();
+                            }
+                        }
+                        MediaPreview::ImageBlob { .. } => {}
+                    }
+                }
+
+                div()
+                    .id("preview-scroll-files")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .p_3()
+                    .rounded(px(m.card_radius))
+                    .bg(Theme::color(p.preview_card_bg))
+                    .border_1()
+                    .border_color(Theme::color(p.preview_card_border))
+                    .children(entries.iter().map(|entry| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(m.control_radius))
+                            .bg(Theme::color(p.surface_elevated))
+                            .border_1()
+                            .border_color(Theme::color(p.border_hairline))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Theme::color(p.text_primary))
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(m.mono_font)
+                                    .text_xs()
+                                    .text_color(Theme::color(p.text_muted))
+                                    .truncate()
+                                    .child(entry.path.clone()),
+                            )
+                    }))
+                    .into_any_element()
+            }
             ClipPayload::PlainText { text, .. }
             | ClipPayload::RichText {
                 plain_text: text, ..
@@ -1869,6 +2006,35 @@ fn render_color_swatch_card(
                         )),
                 ),
         )
+}
+
+fn render_quick_look_badge(
+    theme: Theme,
+    cx: &mut Context<SplitSpotlightPopover>,
+) -> impl IntoElement {
+    let p = theme.palette;
+    div()
+        .id("btn-quick-look-expand")
+        .absolute()
+        .top_2p5()
+        .right_2p5()
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.0))
+        .bg(Theme::color(p.shell_bg))
+        .border_1()
+        .border_color(Theme::color(p.shell_border))
+        .hover(move |s| {
+            s.bg(Theme::color(p.btn_hover))
+                .text_color(Theme::color(p.text_primary))
+        })
+        .cursor_pointer()
+        .text_xs()
+        .text_color(Theme::color(p.text_secondary))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_quick_look_selected(window, cx);
+        }))
+        .child("⤢ Space")
 }
 
 fn render_color_chip(
@@ -2422,5 +2588,48 @@ mod tests {
         // Cmd+Delete deletes the selected item even while searching
         cx.simulate_keystrokes("cmd-backspace");
         view.read_with(cx, |p, _| assert_eq!(p.items.len(), 0));
+    }
+
+    #[gpui::test]
+    fn desktop_e2e_space_opens_quick_look_for_images_and_videos_only(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = Arc::new(FakeDesktopClipboard::default());
+        let services = AppServices::for_testing(dir.path(), clip).unwrap();
+
+        seed_clip(&services, "Plain text note", "Notes");
+        std::thread::sleep(Duration::from_millis(5));
+        services
+            .capture
+            .execute(RawClipboardCapture {
+                plain_text: None,
+                rich_bytes: None,
+                image_png: Some((
+                    include_bytes!("../assets/app-icon-256.png").to_vec(),
+                    256,
+                    256,
+                )),
+                files: vec![],
+                source_app: None,
+                pasteboard_markers: vec![],
+            })
+            .unwrap();
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let v = SplitSpotlightPopover::new(services.clone(), cx);
+            window.focus(&v.focus_handle, cx);
+            v
+        });
+
+        // Space on an Image opens Quick Look and does NOT pollute search_query
+        assert!(!services.is_quick_look_open());
+        cx.simulate_keystrokes("space");
+        assert!(services.is_quick_look_open());
+        view.read_with(cx, |p, _| assert_eq!(p.search_query, ""));
+
+        // Reset and navigate down to plain text: Space does NOT open Quick Look
+        services.set_quick_look_open(false);
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("space");
+        assert!(!services.is_quick_look_open());
     }
 }

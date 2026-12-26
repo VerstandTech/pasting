@@ -1,4 +1,5 @@
 mod popover;
+mod quick_look;
 mod state;
 mod theme;
 
@@ -16,8 +17,9 @@ use pasting_application::CaptureOutcome;
 use pasting_domain::ClipPayload;
 use pasting_infra_local::{DEFAULT_UPDATE_MANIFEST_URL, UpdateState, check_for_update};
 use pasting_platform_macos::{
-    GlobalHotkeyBridge, MacOsTray, TrayAction, TrayAnchor, configure_app_as_accessory,
-    configure_front_window_as_popover, remember_frontmost_app, set_application_icon,
+    GlobalHotkeyBridge, MacOsTray, TrayAction, TrayAnchor, close_video_quick_look,
+    configure_app_as_accessory, configure_front_window_as_popover, is_video_quick_look_open,
+    remember_frontmost_app, set_application_icon,
 };
 use pasting_protocol::current_platform_key;
 
@@ -403,6 +405,8 @@ fn toggle_popover(
 ) {
     if let Some(handle) = active_window.borrow_mut().take() {
         *active_view.borrow_mut() = None;
+        close_video_quick_look();
+        services.set_quick_look_open(false);
         let was_open = handle
             .update(cx, |_, window, _| {
                 window.remove_window();
@@ -451,6 +455,7 @@ fn open_popover(
         let view_slot_blur = view_slot.clone();
         let win_slot_release = win_slot.clone();
         let view_slot_release = view_slot.clone();
+        let services_blur = services_clone.clone();
         let was_activated = Rc::new(Cell::new(window.is_window_active()));
 
         let view = cx.new(|cx| {
@@ -462,11 +467,15 @@ fn open_popover(
             .detach();
 
             // Auto-dismiss popover cleanly when user clicks outside into another app
+            // (stays open while a Quick Look image/video preview window has focus)
             let was_activated_obs = was_activated.clone();
             cx.observe_window_activation(window, move |_this, window, _cx| {
                 if window.is_window_active() {
                     was_activated_obs.set(true);
-                } else if was_activated_obs.get() {
+                } else if was_activated_obs.get()
+                    && !services_blur.is_quick_look_open()
+                    && !is_video_quick_look_open()
+                {
                     *win_slot_blur.borrow_mut() = None;
                     *view_slot_blur.borrow_mut() = None;
                     window.remove_window();

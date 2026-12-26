@@ -238,23 +238,28 @@ impl ClipboardSource for MacOsClipboard {
             return Ok(None);
         }
 
-        // Files
+        // Files (resolve macOS Finder file-reference URLs like `file:///.file/id=...` to real paths)
         let mut files = Vec::new();
         if let Some(url_str) = unsafe { pasteboard.stringForType(NSPasteboardTypeFileURL) } {
             let raw_url = url_str.to_string();
             if let Some(ns_url) = NSURL::URLWithString(&url_str)
-                && let Some(path) = ns_url.path()
+                && let Some(path) = ns_url
+                    .filePathURL()
+                    .and_then(|u| u.path())
+                    .or_else(|| ns_url.path())
             {
                 let path_str = path.to_string();
-                let name = std::path::Path::new(&path_str)
+                let path_obj = std::path::Path::new(&path_str);
+                let name = path_obj
                     .file_name()
                     .map_or_else(|| path_str.clone(), |n| n.to_string_lossy().into_owned());
                 let size_bytes = std::fs::metadata(&path_str).ok().map(|m| m.len());
+                let mime_type = guess_mime_from_extension(path_obj).map(str::to_string);
                 files.push(FileEntry {
                     name,
                     path: path_str,
                     size_bytes,
-                    mime_type: None,
+                    mime_type,
                 });
             } else if !raw_url.is_empty() {
                 files.push(FileEntry {
@@ -305,5 +310,25 @@ impl ClipboardSource for MacOsClipboard {
     #[cfg(not(target_os = "macos"))]
     fn read_snapshot(&self) -> DomainResult<Option<RawClipboardCapture>> {
         Ok(None)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn guess_mime_from_extension(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "bmp" => Some("image/bmp"),
+        "heic" | "heif" => Some("image/heic"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "avi" => Some("video/x-msvideo"),
+        _ => None,
     }
 }

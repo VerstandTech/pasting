@@ -28,11 +28,13 @@ tracing = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true, features = [
     "NSApplication",
+    "NSAppearance",
     "NSBitmapImageRep",
     "NSButton",
     "NSCell",
     "NSControl",
     "NSEvent",
+    "NSGraphics",
     "NSImage",
     "NSImageRep",
     "NSMenu",

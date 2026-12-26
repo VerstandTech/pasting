@@ -27,7 +27,9 @@ pub struct AppServices {
     pub manage: ManageItemsUseCase,
     pub update_state: Arc<Mutex<UpdateState>>,
     accessibility_banner_dismissed: AtomicBool,
+    quick_look_open: AtomicBool,
     image_cache: Mutex<HashMap<BlobId, Arc<Image>>>,
+    file_image_cache: Mutex<HashMap<PathBuf, Arc<Image>>>,
     enrichment_attempted: Mutex<HashSet<ItemId>>,
 }
 
@@ -84,7 +86,9 @@ impl AppServices {
             manage,
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             accessibility_banner_dismissed: AtomicBool::new(false),
+            quick_look_open: AtomicBool::new(false),
             image_cache: Mutex::new(HashMap::new()),
+            file_image_cache: Mutex::new(HashMap::new()),
             enrichment_attempted: Mutex::new(HashSet::new()),
         }))
     }
@@ -129,7 +133,9 @@ impl AppServices {
             manage,
             update_state: Arc::new(Mutex::new(UpdateState::Idle)),
             accessibility_banner_dismissed: AtomicBool::new(false),
+            quick_look_open: AtomicBool::new(false),
             image_cache: Mutex::new(HashMap::new()),
+            file_image_cache: Mutex::new(HashMap::new()),
             enrichment_attempted: Mutex::new(HashSet::new()),
         }))
     }
@@ -155,6 +161,14 @@ impl AppServices {
     pub fn dismiss_accessibility_banner(&self) {
         self.accessibility_banner_dismissed
             .store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_quick_look_open(&self) -> bool {
+        self.quick_look_open.load(Ordering::SeqCst)
+    }
+
+    pub fn set_quick_look_open(&self, open: bool) {
+        self.quick_look_open.store(open, Ordering::SeqCst);
     }
 
     pub fn capture_current_clipboard(&self) -> DomainResult<CaptureOutcome> {
@@ -261,6 +275,42 @@ impl AppServices {
             .lock()
             .expect("image cache poisoned")
             .insert(blob_id.clone(), image.clone());
+        Some(image)
+    }
+
+    /// Loads and caches an image file from disk (PNG, JPEG, WebP, GIF, TIFF) as a GPUI `Image`.
+    pub fn load_image_file(&self, path: &std::path::Path) -> Option<Arc<Image>> {
+        if let Some(cached) = self
+            .file_image_cache
+            .lock()
+            .expect("file image cache poisoned")
+            .get(path)
+        {
+            return Some(cached.clone());
+        }
+
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        let format = match ext.as_str() {
+            "png" => ImageFormat::Png,
+            "jpg" | "jpeg" => ImageFormat::Jpeg,
+            "webp" => ImageFormat::Webp,
+            "gif" => ImageFormat::Gif,
+            "tif" | "tiff" => ImageFormat::Tiff,
+            "bmp" => ImageFormat::Bmp,
+            _ => return None,
+        };
+
+        // Guard against accidentally reading huge multi-hundred-MB files into memory
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.len() == 0 || meta.len() > 40 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let image = Arc::new(Image::from_bytes(format, bytes));
+        self.file_image_cache
+            .lock()
+            .expect("file image cache poisoned")
+            .insert(path.to_path_buf(), image.clone());
         Some(image)
     }
 }
