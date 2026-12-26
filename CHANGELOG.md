@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.4](https://github.com/VerstandTech/pasting/compare/v0.1.3...v0.1.4) (2026-12-26)
+
+
+### Bug Fixes
+
+* **desktop:** clear stale popover handle on close so Cmd+Shift+V opens on first press ([f1cb503](https://github.com/VerstandTech/pasting/commit/f1cb503680770d5c46bb0e38876aa4b0331ecc4a))
+* **desktop:** launch hidden in tray, bind bundle signature, and stop re-prompting Accessibility ([d9b4a62](https://github.com/VerstandTech/pasting/commit/d9b4a6212f127418bf9f93fce0d01615de769f0f))
+* **macos:** fix Enter auto-paste for text/images and wire Developer ID CI signing & notarization ([1020b34](https://github.com/VerstandTech/pasting/commit/1020b341dce44009b13eb17a3ef480da419c9219))
+
 ## [0.1.3](https://github.com/VerstandTech/pasting/compare/v0.1.2...v0.1.3) (2026-12-24)
 
 
