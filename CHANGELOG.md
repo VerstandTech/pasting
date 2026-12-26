@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/VerstandTech/pasting/compare/v0.1.4...v0.1.5) (2026-12-26)
+
+
+### Features
+
+* **desktop:** add Spacebar Quick Look preview for images, og:images, and videos ([1e3e8c7](https://github.com/VerstandTech/pasting/commit/1e3e8c78c65da7e20e4320f1b7bcc93f6dc794d4))
+
 ## [0.1.4](https://github.com/VerstandTech/pasting/compare/v0.1.3...v0.1.4) (2026-12-26)
 
 
