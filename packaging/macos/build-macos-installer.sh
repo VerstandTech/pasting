@@ -93,7 +93,7 @@ if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_SPECIFIC_
   xcrun stapler staple "${DMG_PATH}"
 fi
 
-rm -rf "${DMG_STAGE}"
+rm -rf "${DMG_STAGE}" "${APP_DIR}"
 echo "Built macOS artifacts:"
 echo "  DMG:    ${DMG_PATH}"
 echo "  Update: ${TAR_PATH}"
